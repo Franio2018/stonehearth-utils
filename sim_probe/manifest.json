@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Sim Probe",
+      "namespace": "sim_probe",
+      "version": 4
+   },
+   "server_init_script": "file(sim_probe_server)"
+}

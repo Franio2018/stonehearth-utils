@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "AI Finder Fix",
+      "namespace": "ai_finder_fix",
+      "version": 3
+   },
+   "server_init_script": "file(ai_finder_fix_server)"
+}
