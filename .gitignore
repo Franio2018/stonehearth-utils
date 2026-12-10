@@ -5,3 +5,6 @@ logs/**/*.txt
 # Not part of the published set
 rotating_autosave/
 Fix-StonehearthX64.ps1
+
+# Session monitor output (raw logs and local memory samples)
+logs/sessions/

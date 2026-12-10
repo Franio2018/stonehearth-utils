@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Load Switch",
+      "namespace": "load_switch",
+      "version": 3
+   },
+   "server_init_script": "file(load_switch_server)"
+}

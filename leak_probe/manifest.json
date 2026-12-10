@@ -1,0 +1,19 @@
+{
+   "info": {
+      "name": "Leak Probe",
+      "namespace": "leak_probe",
+      "version": 3
+   },
+   "server_init_script": "file(leak_probe_server)",
+   "functions": {
+      "log_ui": {
+         "controller": "file(call_handlers/leak_probe_call_handler.lua)",
+         "endpoint": "client"
+      }
+   },
+   "ui": {
+      "js": [
+         "file(ui/leak_probe.js)"
+      ]
+   }
+}
