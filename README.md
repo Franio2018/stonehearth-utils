@@ -16,6 +16,19 @@ Install a mod by copying its folder into `Stonehearth/mods/` (or use
 `dist/trace_leak_fix.smod`) and enabling it in the game's mod list. When you
 load an existing save, choose "Apply Mod Changes", then "Continue".
 
+## Engine analysis (Ghidra)
+
+The 2026-12 measurements point at native memory in the engine
+(`x64/stonehearthd.dll`), not at Lua. `engine_analysis/analyze_engine.ps1` runs
+an unattended Ghidra analysis of that DLL on a machine with enough RAM
+(~16 GB free; 8 GB runs out), runs the first queries (code referencing
+`topology:map_colors`, `_colorCounts` and engine config keys, RTTI classes,
+topology class methods) and packs the Ghidra project for moving to another PC.
+`engine_analysis/PROMPT.md` is a ready prompt for an agent on that machine.
+
+The results contain decompiled game code and stay local: nothing from the
+work folder (`%USERPROFILE%e`) belongs in this repository.
+
 ## Measurements
 
 `logs/2026-10-20_afk_4h_trace_fix/` holds the per-minute measurements from a
