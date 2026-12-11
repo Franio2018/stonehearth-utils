@@ -24,8 +24,20 @@ Settings (optional), `x64\stonehearth_patch.ini`:
 ```ini
 [patch]
 coalesce_threshold=512   ; queue length where coalescing starts; 0 = off
+trace_stats=0            ; N > 0: every N seconds log trace update statistics
 disable=0                ; 1 = keep the DLL but apply no patches
 ```
+
+`trace_stats` is for diagnostics. Each period it logs the number of
+progress events appended, how many distinct calls sent them, the longest UI
+event queue, and the 20 calls that sent the most:
+
+```
+trace stats 60s: progress events 1140000, calls 2900, evictions 0, longest queue 3100, top call_id:count 5123:410000 ...
+```
+
+The UI maps a call id to the uri it traces:
+`radiant._tracerMap[uri]._call_id`. Cost: about 0.2 us per event.
 
 The environment variables `STONEHEARTH_COALESCE_THRESHOLD` and
 `STONEHEARTH_PATCH_DISABLE=1` override the file.

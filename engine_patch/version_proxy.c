@@ -267,6 +267,70 @@ static QueueSlot *slot_for(void *queue, double call_id)
     return &queue_slots[h >> (64 - SLOT_BITS)];
 }
 
+/* Optional trace statistics (trace_stats=<seconds> in the ini, 0 = off): every
+ * period, log how many progress events were appended in total, how many
+ * distinct calls sent them, the longest queue seen, and the 20 calls that
+ * sent the most. The UI knows which uri each call id traces
+ * (radiant._tracerMap[uri]._call_id). Counts live in a direct-mapped table;
+ * a call that loses its slot to another starts counting again ("evictions"). */
+#define STAT_BITS 16
+typedef struct {
+    double call_id;
+    LONG count;
+} StatSlot;
+static StatSlot stat_slots[1 << STAT_BITS];
+static LONG trace_stats_seconds;
+static LONG stat_progress, stat_evictions, stat_max_queue;
+static ULONGLONG stat_since;
+
+static void stats_report(ULONGLONG now)
+{
+    StatSlot top[20];
+    char buf[900];
+    int ntop = 0, i, j, len;
+    LONG calls = 0;
+
+    for (i = 0; i < (1 << STAT_BITS); i++) {
+        StatSlot *s = &stat_slots[i];
+        if (s->count <= 0) continue;
+        calls++;
+        if (ntop < 20 || s->count > top[ntop - 1].count) {
+            j = ntop < 20 ? ntop++ : 19;
+            while (j > 0 && top[j - 1].count < s->count) {
+                top[j] = top[j - 1];
+                j--;
+            }
+            top[j] = *s;
+        }
+    }
+    len = wsprintfA(buf, "trace stats %lus: progress events %ld, calls %ld, evictions %ld, longest queue %ld, top call_id:count",
+                    (unsigned long)((now - stat_since) / 1000), stat_progress, calls, stat_evictions, stat_max_queue);
+    for (i = 0; i < ntop && len < 860; i++) {
+        len += wsprintfA(buf + len, " %ld:%ld", (long)top[i].call_id, top[i].count);
+    }
+    log_line("%s", buf);
+    memset(stat_slots, 0, sizeof(stat_slots));
+    stat_progress = stat_evictions = stat_max_queue = 0;
+    stat_since = now;
+}
+
+static void stats_note(double call_id, LONG queue_length)
+{
+    unsigned long long h = (unsigned long long)(long long)call_id * 0x9E3779B97F4A7C15ull;
+    StatSlot *s = &stat_slots[h >> (64 - STAT_BITS)];
+    ULONGLONG now = GetTickCount64();
+    if (!stat_since) stat_since = now;
+    if (s->count > 0 && s->call_id != call_id) {
+        stat_evictions++;
+        s->count = 0;
+    }
+    s->call_id = call_id;
+    s->count++;
+    stat_progress++;
+    if (queue_length > stat_max_queue) stat_max_queue = queue_length;
+    if (now - stat_since >= (ULONGLONG)trace_stats_seconds * 1000) stats_report(now);
+}
+
 /* Called right after a progress event was appended. If the queue is long and
  * the same call already has a progress event queued, the new event replaces
  * it in place. Returns 1 if an older event was dropped. O(1). */
@@ -285,6 +349,7 @@ static int coalesce_queue(void *array_internal, LONG threshold)
     if (!ch || !ch->array) return 0;
     n = (LONG)ch->size;
     if (n < 1 || !progress_call_id(ch->array[n - 1], &cid)) return 0;
+    if (trace_stats_seconds > 0) stats_note(cid, n);
     s = slot_for(array_internal, cid);
     j = s->index;
     if (n >= threshold && n >= 2 && s->queue == array_internal && s->call_id == cid
@@ -383,6 +448,7 @@ static int install_append_hook(BYTE *base)
 /* Optional settings file next to Stonehearth.exe:
  *   [patch]
  *   coalesce_threshold=512   ; 0 turns coalescing off
+ *   trace_stats=0            ; N > 0: log trace update statistics every N seconds
  *   disable=0                ; 1 = proxy only, no patches
  * The environment variables STONEHEARTH_COALESCE_THRESHOLD and
  * STONEHEARTH_PATCH_DISABLE override the file. */
@@ -406,6 +472,7 @@ static void read_coalesce_threshold(void)
     if (!ini_path[0]) init_ini_path();
     if (ini_path[0]) {
         coalesce_threshold = (LONG)GetPrivateProfileIntW(L"patch", L"coalesce_threshold", coalesce_threshold, ini_path);
+        trace_stats_seconds = (LONG)GetPrivateProfileIntW(L"patch", L"trace_stats", 0, ini_path);
     }
     n = GetEnvironmentVariableA("STONEHEARTH_COALESCE_THRESHOLD", v, sizeof(v));
     if (n == 0 || n >= sizeof(v)) return;
@@ -489,6 +556,9 @@ static int apply_patches(HMODULE engine)
         log_line("applied: coalesce superseded trace updates when the UI event queue has >= %ld events",
                  coalesce_threshold);
         applied++;
+        if (trace_stats_seconds > 0) {
+            log_line("trace stats every %ld s (diagnostics)", trace_stats_seconds);
+        }
     }
     return applied;
 }
