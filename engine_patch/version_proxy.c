@@ -658,6 +658,8 @@ static int is_cef_helper(void)
     return 0;
 }
 
+static void start_loading_window(void);
+
 /* Fallback if the engine was not visible yet when this DLL loaded: retry
  * for 30 s from a thread (it starts after the loader lock is released). */
 static DWORD WINAPI wait_for_engine(LPVOID arg)
@@ -669,11 +671,555 @@ static DWORD WINAPI wait_for_engine(LPVOID arg)
             init_log_path();
             log_line("stonehearth patch: engine appeared after %d ms", i * 100);
             try_patch();
+            start_loading_window();
             return 0;
         }
         Sleep(100);
     }
     return 0;
+}
+
+/* ------------------------------------------------------------ loading window
+ *
+ * Optional (loading_window=1 in the ini): a small always-on-top window that
+ * shows what the game is doing while it starts and while it loads a save,
+ * before and under the "Radiant" splash, with a progress bar and memory use.
+ * It only reads stonehearth.log (the phases below are log lines) and the
+ * process memory counters; it changes nothing in the game. It never takes
+ * focus; a click hides it until the next start or load. Phase times of the
+ * last run are kept in the ini ([loading_times]) to estimate progress and
+ * time left.
+ */
+typedef struct {
+    const char *name;
+    const char *markers[3];   /* any of these in a log line starts the phase */
+} LoadPhase;
+
+static const LoadPhase startup_phases[] = {
+    { "Starting the engine",       { NULL } },
+    { "Mounting mods",             { "| resources ", "Modules have been modified", NULL } },
+    { "Starting the renderer",     { "Initializing OpenGL", "Initializing GL2 backend", NULL } },
+    { "Starting the interface",    { "cef started", NULL } },
+    { "Building the item catalog", { "stonehearth_ace.catalog", NULL } },
+    { "Initializing mods",         { "Mod List:", "ACE server service initialized", "monkey-patching" } },
+    { "Signing in",                { "Authenticating", NULL } },
+    { "Starting the client",       { "Authenticated", NULL } },
+};
+static const char *startup_done[] = { "stopped buffering", NULL };
+
+static const LoadPhase load_phases[] = {
+    { "Preparing to load the save",  { NULL } },
+    { "Reloading mods",              { "| resources ", NULL } },
+    { "Loading the world",           { "load progress", NULL } },
+    { "Rebuilding the item catalog", { "stonehearth_ace.catalog", NULL } },
+    { "Initializing mods",           { "Mod List:", "ACE server service initialized", "monkey-patching" } },
+    { "Starting the simulation",     { NULL } },   /* the first line after the mod init lines */
+};
+static const char *load_start[] = { "loading save \"", "Loading save:", NULL };
+static const char *load_done[] = { "Finished Loading Simulation", "finished loading game", NULL };
+
+#define SEQ_NONE 0
+#define SEQ_STARTUP 1
+#define SEQ_LOAD 2
+#define MAX_PHASES 8
+
+static struct {
+    WCHAR log_file[MAX_PATH];
+    int seq, phase, nphases, done, hidden_by_user, load_pct, saw_mod_init;
+    ULONGLONG seq_start, phase_start, done_at;   /* ms, GetTickCount64 */
+    LONG took[MAX_PHASES];                         /* ms per phase, this run */
+    LONG expect[MAX_PHASES];                       /* ms per phase, last run */
+    char last_msg[200];
+    HWND hwnd;
+    int offscreen;   /* tests: create the window off screen */
+} lw;
+
+static int line_has(const char *line, const char *const *markers)
+{
+    int i;
+    for (i = 0; markers && markers[i]; i++) {
+        if (strstr(line, markers[i])) return 1;
+    }
+    return 0;
+}
+
+static const LoadPhase *lw_phases(void)
+{
+    return lw.seq == SEQ_LOAD ? load_phases : startup_phases;
+}
+
+static void lw_load_expect(void)
+{
+    int i;
+    WCHAR key[32];
+    for (i = 0; i < lw.nphases; i++) {
+        wsprintfW(key, L"%s_%d", lw.seq == SEQ_LOAD ? L"load" : L"startup", i);
+        lw.expect[i] = ini_path[0] ? (LONG)GetPrivateProfileIntW(L"loading_times", key, 0, ini_path) : 0;
+        lw.took[i] = 0;
+    }
+}
+
+static void lw_save_took(void)
+{
+    int i;
+    WCHAR key[32], val[16];
+    if (!ini_path[0]) return;
+    for (i = 0; i < lw.nphases; i++) {
+        wsprintfW(key, L"%s_%d", lw.seq == SEQ_LOAD ? L"load" : L"startup", i);
+        wsprintfW(val, L"%ld", lw.took[i]);
+        WritePrivateProfileStringW(L"loading_times", key, val, ini_path);
+    }
+}
+
+static void lw_begin(int seq, ULONGLONG start)
+{
+    lw.seq = seq;
+    lw.nphases = seq == SEQ_LOAD ? (int)COUNT(load_phases) : (int)COUNT(startup_phases);
+    lw.phase = 0;
+    lw.done = 0;
+    lw.hidden_by_user = 0;
+    lw.load_pct = -1;
+    lw.saw_mod_init = 0;
+    lw.seq_start = lw.phase_start = start;
+    lw_load_expect();
+}
+
+static void lw_advance(int phase, ULONGLONG now)
+{
+    if (phase <= lw.phase || phase >= lw.nphases) return;
+    lw.took[lw.phase] = (LONG)(now - lw.phase_start);
+    lw.phase = phase;
+    lw.phase_start = now;
+}
+
+static void lw_finish(ULONGLONG now)
+{
+    lw.took[lw.phase] = (LONG)(now - lw.phase_start);
+    lw.done = 1;
+    lw.done_at = now;
+    lw_save_took();
+    log_line("loading window: %s took %lu s", lw.seq == SEQ_LOAD ? "save load" : "startup",
+             (unsigned long)((now - lw.seq_start) / 1000));
+}
+
+static void lw_on_line(const char *line, ULONGLONG now)
+{
+    const LoadPhase *phases;
+    const char *msg;
+    int i, n;
+
+    /* keep the message part (after "time | side | level | logger | ") */
+    msg = line;
+    for (i = 0, n = 0; line[i] && n < 4; i++) {
+        if (line[i] == '|' ) { n++; msg = line + i + 1; }
+    }
+    while (*msg == ' ') msg++;
+    lstrcpynA(lw.last_msg, msg, sizeof(lw.last_msg));
+
+    if (line_has(line, load_start) && !(lw.seq == SEQ_LOAD && !lw.done)) {
+        lw_begin(SEQ_LOAD, now);
+        return;
+    }
+    if (lw.seq == SEQ_NONE || lw.done) return;
+    if (line_has(line, lw.seq == SEQ_LOAD ? load_done : startup_done)) {
+        lw_finish(now);
+        return;
+    }
+    phases = lw_phases();
+    if (lw.seq == SEQ_LOAD && lw.phase == 2) {
+        const char *p = strstr(line, "%");
+        if (p && strstr(line, "load progress")) {
+            int v = 0, mul = 1;
+            while (p > line && p[-1] >= '0' && p[-1] <= '9') { p--; v += (*p - '0') * mul; mul *= 10; }
+            if (v >= 0 && v <= 100) lw.load_pct = v;
+        }
+    }
+    if (lw.seq == SEQ_LOAD && lw.phase == 4) {
+        if (strstr(line, "monkey-patching")) {
+            lw.saw_mod_init = 1;
+        } else if (lw.saw_mod_init) {
+            lw_advance(5, now);
+            return;
+        }
+    }
+    for (i = lw.nphases - 1; i > lw.phase; i--) {
+        if (line_has(line, phases[i].markers)) {
+            lw_advance(i, now);
+            break;
+        }
+    }
+}
+
+/* tail the log: read what was appended since last time */
+static HANDLE lw_file = INVALID_HANDLE_VALUE;
+static LONGLONG lw_offset;
+static char lw_partial[1024];
+static int lw_partial_len;
+
+static void lw_poll_log(void)
+{
+    char buf[16384];
+    DWORD got = 0, i;
+    LARGE_INTEGER size;
+    ULONGLONG now = GetTickCount64();
+
+    if (lw_file == INVALID_HANDLE_VALUE) {
+        lw_file = CreateFileW(lw.log_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (lw_file == INVALID_HANDLE_VALUE) return;
+        lw_offset = 0;
+        lw_partial_len = 0;
+    }
+    if (!GetFileSizeEx(lw_file, &size)) return;
+    if (size.QuadPart < lw_offset) {   /* recreated by a new game start */
+        lw_offset = 0;
+        lw_partial_len = 0;
+    }
+    while (lw_offset < size.QuadPart) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = lw_offset;
+        if (!SetFilePointerEx(lw_file, pos, NULL, FILE_BEGIN)) return;
+        if (!ReadFile(lw_file, buf, sizeof(buf), &got, NULL) || got == 0) return;
+        lw_offset += got;
+        for (i = 0; i < got; i++) {
+            char c = buf[i];
+            if (c == '\n' || c == '\r') {
+                if (lw_partial_len > 0) {
+                    lw_partial[lw_partial_len] = 0;
+                    lw_on_line(lw_partial, now);
+                    lw_partial_len = 0;
+                }
+            } else if (lw_partial_len < (int)sizeof(lw_partial) - 1) {
+                lw_partial[lw_partial_len++] = c;
+            }
+        }
+    }
+}
+
+static void lw_fmt_gb(char *out, unsigned long long bytes)
+{
+    unsigned long long tenths = bytes / (1024ull * 1024 * 1024 / 10);
+    if (bytes < 1024ull * 1024 * 1024) {
+        wsprintfA(out, "%lu MB", (unsigned long)(bytes / (1024 * 1024)));
+        return;
+    }
+    wsprintfA(out, "%lu.%lu GB", (unsigned long)(tenths / 10), (unsigned long)(tenths % 10));
+}
+
+static void lw_fmt_time(char *out, ULONGLONG ms)
+{
+    unsigned long s = (unsigned long)(ms / 1000);
+    wsprintfA(out, "%lu:%02lu", s / 60, s % 60);
+}
+
+typedef BOOL (WINAPI *get_pmi_fn)(HANDLE, void *, DWORD);
+
+/* draws the window's content onto dc (double buffered) */
+static void lw_draw(HDC dc, RECT rc)
+{
+    RECT bar;
+    HDC mem;
+    HBITMAP bmp, old_bmp;
+    HFONT big, normal, small, old_font;
+    HBRUSH b;
+    char text[300], a[32], c[32], d[32], e[32];
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG elapsed = lw.seq ? now - lw.seq_start : 0;
+    LONGLONG expect_total = 0, expect_done = 0;
+    int i, pct;
+    MEMORYSTATUSEX ms;
+    struct { DWORD cb, faults; SIZE_T peak_ws, ws, a1, a2, a3, a4, pagefile, peak_pagefile, priv; } pmi;
+    static get_pmi_fn get_pmi;
+
+    mem = CreateCompatibleDC(dc);
+    bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    old_bmp = (HBITMAP)SelectObject(mem, bmp);
+    b = CreateSolidBrush(RGB(30, 31, 36));
+    FillRect(mem, &rc, b);
+    DeleteObject(b);
+    SetBkMode(mem, TRANSPARENT);
+    big = CreateFontA(20, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    normal = CreateFontA(16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    small = CreateFontA(13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+
+    /* progress: from last run's phase times if known, else by phase count */
+    for (i = 0; i < lw.nphases; i++) {
+        expect_total += lw.expect[i];
+        if (i < lw.phase) expect_done += lw.expect[i];
+    }
+    if (lw.done) {
+        pct = 100;
+    } else if (expect_total > 0) {
+        LONGLONG in_phase = (LONGLONG)(now - lw.phase_start);
+        if (in_phase > lw.expect[lw.phase]) in_phase = lw.expect[lw.phase];
+        pct = (int)(100 * (expect_done + in_phase) / expect_total);
+    } else {
+        pct = lw.nphases ? 100 * lw.phase / lw.nphases : 0;
+        if (lw.seq == SEQ_LOAD && lw.phase == 2 && lw.load_pct >= 0) pct += lw.load_pct / lw.nphases;
+    }
+    if (pct > 99 && !lw.done) pct = 99;
+
+    old_font = (HFONT)SelectObject(mem, big);
+    SetTextColor(mem, RGB(240, 240, 240));
+    wsprintfA(text, "Stonehearth is %s", lw.seq == SEQ_LOAD ? "loading a save" : "starting");
+    TextOutA(mem, 16, 10, text, lstrlenA(text));
+
+    SelectObject(mem, normal);
+    if (lw.done) {
+        wsprintfA(text, "Done");
+    } else if (lw.seq == SEQ_LOAD && lw.phase == 2 && lw.load_pct >= 0) {
+        wsprintfA(text, "%s %d%%  (step %d of %d)", lw_phases()[lw.phase].name, lw.load_pct, lw.phase + 1, lw.nphases);
+    } else {
+        wsprintfA(text, "%s  (step %d of %d)", lw_phases()[lw.phase].name, lw.phase + 1, lw.nphases);
+    }
+    TextOutA(mem, 16, 38, text, lstrlenA(text));
+
+    bar.left = 16; bar.top = 62; bar.right = rc.right - 16; bar.bottom = 80;
+    b = CreateSolidBrush(RGB(60, 62, 70));
+    FillRect(mem, &bar, b);
+    DeleteObject(b);
+    bar.right = bar.left + (bar.right - bar.left) * pct / 100;
+    b = CreateSolidBrush(RGB(96, 168, 96));
+    FillRect(mem, &bar, b);
+    DeleteObject(b);
+
+    lw_fmt_time(a, elapsed);
+    if (expect_total > 0 && !lw.done && (LONGLONG)elapsed < expect_total) {
+        lw_fmt_time(c, (ULONGLONG)(expect_total - (LONGLONG)elapsed));
+        wsprintfA(text, "%d%% overall   %s elapsed, about %s left (from the last run)", pct, a, c);
+    } else {
+        wsprintfA(text, "%d%% overall   %s elapsed", pct, a);
+    }
+    TextOutA(mem, 16, 86, text, lstrlenA(text));
+
+    if (!get_pmi) get_pmi = (get_pmi_fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+    ms.dwLength = sizeof(ms);
+    if (get_pmi && GlobalMemoryStatusEx(&ms)) {
+        ZeroMemory(&pmi, sizeof(pmi));
+        pmi.cb = sizeof(pmi);
+        if (get_pmi(GetCurrentProcess(), &pmi, sizeof(pmi))) {
+            lw_fmt_gb(a, pmi.priv);
+            lw_fmt_gb(c, pmi.ws);
+            lw_fmt_gb(d, ms.ullAvailPhys);
+            lw_fmt_gb(e, ms.ullTotalPhys);
+            wsprintfA(text, "Game memory %s (%s in RAM)   System: %s free of %s", a, c, d, e);
+            TextOutA(mem, 16, 108, text, lstrlenA(text));
+        }
+    }
+
+    SelectObject(mem, small);
+    SetTextColor(mem, RGB(150, 150, 158));
+    {
+        RECT r2;
+        r2.left = 16; r2.top = 132; r2.right = rc.right - 16; r2.bottom = rc.bottom - 4;
+        DrawTextA(mem, lw.last_msg, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    DeleteObject(big);
+    DeleteObject(normal);
+    DeleteObject(small);
+}
+
+static void lw_paint(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    RECT rc;
+    HDC dc = BeginPaint(hwnd, &ps);
+    GetClientRect(hwnd, &rc);
+    lw_draw(dc, rc);
+    EndPaint(hwnd, &ps);
+}
+
+/* Test hooks: the window's state, and its content rendered to a .bmp file
+ * (no screen capture). state: seq, phase, done, visible, hidden_by_user, load_pct */
+__declspec(dllexport) void stonehearth_loading_window_state(int *out)
+{
+    out[0] = lw.seq;
+    out[1] = lw.phase;
+    out[2] = lw.done;
+    out[3] = lw.hwnd ? IsWindowVisible(lw.hwnd) : 0;
+    out[4] = lw.hidden_by_user;
+    out[5] = lw.load_pct;
+}
+
+__declspec(dllexport) int stonehearth_loading_window_snapshot(const WCHAR *bmp_path)
+{
+    RECT rc;
+    HDC screen, mem;
+    HBITMAP bmp, old;
+    BITMAPINFOHEADER bi;
+    BITMAPFILEHEADER bf;
+    DWORD size, written;
+    void *bits;
+    HANDLE f;
+    int ok = 0;
+    if (!lw.hwnd || !GetClientRect(lw.hwnd, &rc)) return 0;
+    screen = GetDC(NULL);
+    mem = CreateCompatibleDC(screen);
+    ZeroMemory(&bi, sizeof(bi));
+    bi.biSize = sizeof(bi);
+    bi.biWidth = rc.right;
+    bi.biHeight = rc.bottom;
+    bi.biPlanes = 1;
+    bi.biBitCount = 32;
+    bmp = CreateDIBSection(screen, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (bmp && mem) {
+        old = (HBITMAP)SelectObject(mem, bmp);
+        lw_draw(mem, rc);
+        GdiFlush();
+        size = (DWORD)(rc.right * rc.bottom * 4);
+        ZeroMemory(&bf, sizeof(bf));
+        bf.bfType = 0x4D42;
+        bf.bfOffBits = sizeof(bf) + sizeof(bi);
+        bf.bfSize = bf.bfOffBits + size;
+        f = CreateFileW(bmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            WriteFile(f, &bf, sizeof(bf), &written, NULL);
+            WriteFile(f, &bi, sizeof(bi), &written, NULL);
+            WriteFile(f, bits, size, &written, NULL);
+            CloseHandle(f);
+            ok = 1;
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    if (mem) DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    return ok;
+}
+
+static LRESULT CALLBACK lw_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_TIMER: {
+        ULONGLONG now = GetTickCount64();
+        int show;
+        lw_poll_log();
+        show = lw.seq != SEQ_NONE && !lw.hidden_by_user && !(lw.done && now - lw.done_at > 2000);
+        if (show && !IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if (!show && IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+        if (show) InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_PAINT:
+        lw_paint(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN:
+        lw.hidden_by_user = 1;
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* stonehearth.log: the game root (parent of x64), the exe folder, or the
+ * current directory; the first one that appears */
+static int lw_find_log(void)
+{
+    WCHAR exe[MAX_PATH], cand[3][MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    int i, k;
+    if (n == 0 || n >= MAX_PATH) return 0;
+    while (n > 0 && exe[n - 1] != L'\\') n--;
+    exe[n] = 0;                                   /* ...\x64\ */
+    lstrcpyW(cand[1], exe);
+    k = (int)n - 1;
+    while (k > 0 && exe[k - 1] != L'\\') k--;
+    lstrcpynW(cand[0], exe, k + 1);               /* game root */
+    GetCurrentDirectoryW(MAX_PATH - 20, cand[2]);
+    lstrcatW(cand[2], L"\\");
+    for (i = 0; i < 3; i++) {
+        if (lstrlenW(cand[i]) + 20 >= MAX_PATH) continue;
+        lstrcatW(cand[i], L"stonehearth.log");
+        if (GetFileAttributesW(cand[i]) != INVALID_FILE_ATTRIBUTES) {
+            lstrcpyW(lw.log_file, cand[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI lw_thread(LPVOID arg)
+{
+    WNDCLASSW wc;
+    MSG m;
+    int i, w = 560, h = 156;
+    FILETIME created, x1, x2, x3, nowft;
+    ULONGLONG since_start_ms = 0;
+
+    if (arg) {
+        lstrcpynW(lw.log_file, (const WCHAR *)arg, MAX_PATH);
+    } else {
+        for (i = 0; i < 600 && !lw_find_log(); i++) Sleep(100);   /* up to 60 s */
+        if (!lw.log_file[0]) {
+            log_line("loading window: stonehearth.log not found, no window");
+            return 0;
+        }
+    }
+    log_line("loading window: following %S", lw.log_file);
+
+    /* the startup sequence counts from process start */
+    if (GetProcessTimes(GetCurrentProcess(), &created, &x1, &x2, &x3)) {
+        ULARGE_INTEGER a, b;
+        GetSystemTimeAsFileTime(&nowft);
+        a.LowPart = created.dwLowDateTime; a.HighPart = created.dwHighDateTime;
+        b.LowPart = nowft.dwLowDateTime; b.HighPart = nowft.dwHighDateTime;
+        if (b.QuadPart > a.QuadPart) since_start_ms = (b.QuadPart - a.QuadPart) / 10000;
+    }
+    lw_begin(SEQ_STARTUP, GetTickCount64() - since_start_ms);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = lw_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.lpszClassName = L"StonehearthPatchLoadingWindow";
+    RegisterClassW(&wc);
+    lw.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+                              L"Stonehearth loading", WS_POPUP | WS_BORDER,
+                              lw.offscreen ? -32000 : (GetSystemMetrics(SM_CXSCREEN) - w) / 2,
+                              lw.offscreen ? -32000 : GetSystemMetrics(SM_CYSCREEN) - h - 90,
+                              w, h, NULL, NULL, wc.hInstance, NULL);
+    if (!lw.hwnd) {
+        log_line("loading window: CreateWindowEx failed (%lu)", GetLastError());
+        return 0;
+    }
+    SetTimer(lw.hwnd, 1, 250, NULL);
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    return 0;
+}
+
+static void start_loading_window(void)
+{
+    HANDLE t;
+    if (!ini_path[0]) init_ini_path();
+    if (!ini_path[0] || GetPrivateProfileIntW(L"patch", L"loading_window", 0, ini_path) != 1) return;
+    t = CreateThread(NULL, 0, lw_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+}
+
+/* Test hook: run the loading window on a given log file. */
+__declspec(dllexport) void stonehearth_loading_window_test(const WCHAR *log_file, int offscreen)
+{
+    static WCHAR path[MAX_PATH];
+    HANDLE t;
+    if (!ini_path[0]) init_ini_path();
+    if (!log_path[0]) init_log_path();
+    lstrcpynW(path, log_file, MAX_PATH);
+    lw.offscreen = offscreen;
+    t = CreateThread(NULL, 0, lw_thread, path, 0, NULL);
+    if (t) CloseHandle(t);
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
@@ -694,6 +1240,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
             log_line("stonehearth patch loaded (proxy version.dll, real one %s)",
                      real_version ? "loaded" : "MISSING");
             try_patch();
+            start_loading_window();
         } else if (is_game_exe()) {
             HANDLE t = CreateThread(NULL, 0, wait_for_engine, NULL, 0, NULL);
             if (t) CloseHandle(t);

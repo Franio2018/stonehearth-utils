@@ -25,8 +25,21 @@ Settings (optional), `x64\stonehearth_patch.ini`:
 [patch]
 coalesce_threshold=512   ; queue length where coalescing starts; 0 = off
 trace_stats=0            ; N > 0: every N seconds log trace update statistics
+loading_window=0         ; 1: show a loading window while the game starts and loads a save
 disable=0                ; 1 = keep the DLL but apply no patches
 ```
+
+`loading_window=1` shows a small always-on-top window from the moment the
+game process starts (before the "Radiant" splash) until the game is ready, and
+again while a save loads. It shows the current phase (mounting mods, starting
+the renderer and the interface, building the ACE item catalog, initializing
+mods, signing in; for a save: reloading mods, loading the world with the
+game's own percentage, rebuilding the catalog, initializing mods, starting the
+simulation), a progress bar, elapsed time, time left estimated from the
+previous run's phase times (kept in `[loading_times]` in the ini), the game's
+memory and the system's free memory, and the last log line. It only reads
+`stonehearth.log` and memory counters, never takes focus, and a click hides it
+until the next start or load.
 
 `trace_stats` is for diagnostics. Each period it logs the number of
 progress events appended, how many distinct calls sent them, the longest UI
