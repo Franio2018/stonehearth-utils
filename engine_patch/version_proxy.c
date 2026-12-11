@@ -134,6 +134,259 @@ static const BytePatch byte_patches[] = {
 
 static volatile LONG patches_applied = -1;   /* -1 not tried, else number applied */
 
+/* ------------------------------------------------------------------ coalescing
+ *
+ * The UI long-polls radiant:get_events; the engine appends every event for
+ * the UI session to one JSON array (FUN_181108ea0) and get_events returns the
+ * whole array at once. Each trace update is a radiant_call_progress event
+ * carrying the full JSON of the traced object. When the UI stalls (JS heap,
+ * dead renderer), the array grows by every update of every trace and the
+ * next response reaches gigabytes (the +4..11 GB spikes and the crashes).
+ *
+ * Once a session's queue has at least `coalesce_threshold` events (the UI is
+ * not keeping up), appending a progress event for a call drops the older
+ * queued progress event of the same call: only the latest state is kept.
+ * Below the threshold nothing changes.
+ *
+ * libjson layout in this engine (checked with the engine's own functions
+ * in a test harness):
+ *   JSONNode            = pointer to internal node; array/object children
+ *                         are heap JSONNode holders (operator new(8))
+ *   internal +0x00 u8   type (1 string, 2 number, 4 array, 5 object)
+ *            +0x08      name (std::string)    +0x30 string value (std::string)
+ *            +0x58 f64  number value          +0x60 size_t refcount
+ *            +0x90      children: { JSONNode **array; u32 size; u32 capacity; }
+ */
+
+typedef struct {
+    union { char buf[16]; char *ptr; } u;
+    size_t size;
+    size_t cap;
+} MsvcString;
+
+typedef struct {
+    void **array;
+    DWORD size;
+    DWORD capacity;
+} JsonChildren;
+
+#define JI_TYPE(p)     (*(BYTE *)(p))
+#define JI_NAME(p)     ((MsvcString *)((BYTE *)(p) + 0x08))
+#define JI_STR(p)      ((MsvcString *)((BYTE *)(p) + 0x30))
+#define JI_NUM(p)      (*(double *)((BYTE *)(p) + 0x58))
+#define JI_REF(p)      (*(size_t *)((BYTE *)(p) + 0x60))
+#define JI_CHILDREN(p) (*(JsonChildren **)((BYTE *)(p) + 0x90))
+#define JSON_STRING 1
+#define JSON_NUMBER 2
+#define JSON_ARRAY  4
+#define JSON_NODE   5
+
+#define RVA_APPEND_THUNK  0x3689F     /* jmp FUN_181108ea0 (the only way it is called) */
+#define RVA_APPEND        0x1108EA0   /* append event to the UI session's queue */
+#define RVA_MAP_FIND      0x110B9A0   /* session map find(map, out iterator, key*) */
+#define RVA_NODE_RELEASE  0x1B3030    /* JSONNode destructor: drop the internal reference */
+#define RVA_OP_DELETE     0x2978      /* engine operator delete */
+
+typedef void (*append_fn)(void *reactor, UINT_PTR session, MsvcString *type, void *event);
+typedef void (*map_find_fn)(void *map, void **out_iter, UINT_PTR *key);
+typedef void (*node_release_fn)(void *json_node);
+typedef void (*op_delete_fn)(void *p);
+
+static append_fn real_append;
+static map_find_fn map_find;
+static node_release_fn node_release;
+static op_delete_fn op_delete;
+static LONG coalesce_threshold = 512;
+static volatile LONG coalesced_count;
+
+static const char *str_data(const MsvcString *s)
+{
+    return s->cap >= 16 ? s->u.ptr : s->u.buf;
+}
+
+static int str_eq(const MsvcString *s, const char *lit)
+{
+    size_t n = (size_t)lstrlenA(lit);
+    return s->size == n && memcmp(str_data(s), lit, n) == 0;
+}
+
+static void *child_named(void *internal, const char *name)
+{
+    JsonChildren *c = JI_CHILDREN(internal);
+    DWORD i;
+    if (!c || !c->array) {
+        return NULL;
+    }
+    for (i = 0; i < c->size; i++) {
+        void *in = c->array[i] ? *(void **)c->array[i] : NULL;
+        if (in && str_eq(JI_NAME(in), name)) {
+            return in;
+        }
+    }
+    return NULL;
+}
+
+/* call_id of a queued {type: "radiant_call_progress", data: {call_id: N, ...}} event */
+static int progress_call_id(void *holder, double *call_id)
+{
+    void *ev, *t, *d, *c;
+    if (!holder || !(ev = *(void **)holder) || JI_TYPE(ev) != JSON_NODE) return 0;
+    t = child_named(ev, "type");
+    if (!t || JI_TYPE(t) != JSON_STRING || !str_eq(JI_STR(t), "radiant_call_progress")) return 0;
+    d = child_named(ev, "data");
+    if (!d || JI_TYPE(d) != JSON_NODE) return 0;
+    c = child_named(d, "call_id");
+    if (!c || JI_TYPE(c) != JSON_NUMBER) return 0;
+    *call_id = JI_NUM(c);
+    return 1;
+}
+
+/* If the queue is long and its last event is a progress event, drop the
+ * previous progress event of the same call. Returns 1 if one was dropped. */
+static int coalesce_queue(void *array_internal, LONG threshold)
+{
+    JsonChildren *ch;
+    double cid, other;
+    LONG j, n;
+    void *victim;
+
+    if (!node_release || !op_delete) return 0;   /* hook not installed */
+    if (threshold <= 0 || !array_internal || JI_TYPE(array_internal) != JSON_ARRAY) return 0;
+    if (JI_REF(array_internal) != 1) return 0;   /* shared (copy-on-write): leave it alone */
+    ch = JI_CHILDREN(array_internal);
+    if (!ch || !ch->array) return 0;
+    n = (LONG)ch->size;
+    if (n < threshold || n < 2) return 0;
+    if (!progress_call_id(ch->array[n - 1], &cid)) return 0;
+    for (j = n - 2; j >= 0; j--) {
+        if (progress_call_id(ch->array[j], &other) && other == cid) {
+            victim = ch->array[j];
+            memmove(&ch->array[j], &ch->array[j + 1], (size_t)(n - 1 - j) * sizeof(void *));
+            ch->array[n - 1] = NULL;
+            ch->size = (DWORD)(n - 1);
+            node_release(victim);
+            op_delete(victim);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hook_append(void *reactor, UINT_PTR session, MsvcString *type, void *event)
+{
+    void *it[4] = { 0, 0, 0, 0 };
+    UINT_PTR key = session;
+    void *end;
+    LONG n;
+
+    real_append(reactor, session, type, event);
+    if (coalesce_threshold <= 0 || !type || !str_eq(type, "radiant_call_progress")) {
+        return;
+    }
+    map_find((BYTE *)reactor + 8, it, &key);
+    end = *(void **)((BYTE *)reactor + 0x10);
+    if (!it[0] || it[0] == end) {
+        return;
+    }
+    if (coalesce_queue(*(void **)((BYTE *)it[0] + 0x18), coalesce_threshold)) {
+        n = InterlockedIncrement(&coalesced_count);
+        if (n == 1 || n % 10000 == 0) {
+            log_line("coalesced %ld superseded trace updates so far (UI event queue over %ld events)",
+                     n, coalesce_threshold);
+        }
+    }
+}
+
+/* Point the engine's jump thunk to FUN_181108ea0 at hook_append, through a
+ * jump stub allocated within +-2 GB of the thunk. */
+static int install_append_hook(BYTE *base)
+{
+    BYTE *thunk = base + RVA_APPEND_THUNK;
+    BYTE *stub = NULL;
+    LONG rel;
+    DWORD old;
+    INT_PTR delta;
+    int k;
+
+    if (thunk[0] != 0xE9 || thunk + 5 + *(LONG *)(thunk + 1) != base + RVA_APPEND) {
+        log_line("append thunk at rva %06lx is not 'jmp FUN_181108ea0'. Coalescing not installed.",
+                 (DWORD)RVA_APPEND_THUNK);
+        return 0;
+    }
+    for (k = 1; k < 64 && !stub; k++) {   /* search below the module, 16 MB steps */
+        BYTE *want = (BYTE *)(((UINT_PTR)base - (UINT_PTR)k * 0x1000000u) & ~(UINT_PTR)0xFFFF);
+        stub = (BYTE *)VirtualAlloc(want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    }
+    if (!stub) {
+        log_line("no memory near the engine for the hook stub. Coalescing not installed.");
+        return 0;
+    }
+    delta = stub - (thunk + 5);
+    if (delta > 0x7FFFFFFF || delta < -(INT_PTR)0x80000000) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        log_line("hook stub out of jump range. Coalescing not installed.");
+        return 0;
+    }
+    stub[0] = 0xFF; stub[1] = 0x25; *(DWORD *)(stub + 2) = 0;   /* jmp [rip+0] */
+    *(void **)(stub + 6) = (void *)hook_append;
+    VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), stub, 14);
+
+    real_append = (append_fn)(base + RVA_APPEND);
+    map_find = (map_find_fn)(base + RVA_MAP_FIND);
+    node_release = (node_release_fn)(base + RVA_NODE_RELEASE);
+    op_delete = (op_delete_fn)(base + RVA_OP_DELETE);
+
+    rel = (LONG)delta;
+    if (!VirtualProtect(thunk + 1, 4, PAGE_EXECUTE_READWRITE, &old)) {
+        log_line("VirtualProtect failed (%lu) on the append thunk", GetLastError());
+        return 0;
+    }
+    *(LONG *)(thunk + 1) = rel;   /* patched before the engine runs (DllMain of a dependency) */
+    VirtualProtect(thunk + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), thunk, 5);
+    return 1;
+}
+
+/* Optional settings file next to Stonehearth.exe:
+ *   [patch]
+ *   coalesce_threshold=512   ; 0 turns coalescing off
+ *   disable=0                ; 1 = proxy only, no patches
+ * The environment variables STONEHEARTH_COALESCE_THRESHOLD and
+ * STONEHEARTH_PATCH_DISABLE override the file. */
+static WCHAR ini_path[MAX_PATH];
+
+static void init_ini_path(void)
+{
+    DWORD n = GetModuleFileNameW(NULL, ini_path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) { ini_path[0] = 0; return; }
+    while (n > 0 && ini_path[n - 1] != L'\\') n--;
+    ini_path[n] = 0;
+    if (n + 24 >= MAX_PATH) { ini_path[0] = 0; return; }
+    lstrcatW(ini_path, L"stonehearth_patch.ini");
+}
+
+static void read_coalesce_threshold(void)
+{
+    char v[16];
+    DWORD n, i;
+    LONG x = 0;
+    if (!ini_path[0]) init_ini_path();
+    if (ini_path[0]) {
+        coalesce_threshold = (LONG)GetPrivateProfileIntW(L"patch", L"coalesce_threshold", coalesce_threshold, ini_path);
+    }
+    n = GetEnvironmentVariableA("STONEHEARTH_COALESCE_THRESHOLD", v, sizeof(v));
+    if (n == 0 || n >= sizeof(v)) return;
+    for (i = 0; i < n && v[i] >= '0' && v[i] <= '9'; i++) x = x * 10 + (v[i] - '0');
+    if (i == n) coalesce_threshold = x;
+}
+
+/* Test hook: run the queue coalescing on an array built by a test harness. */
+__declspec(dllexport) int stonehearth_coalesce_test(void *array_internal, LONG threshold)
+{
+    return coalesce_queue(array_internal, threshold);
+}
+
 static int engine_matches(BYTE *base)
 {
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
@@ -197,6 +450,14 @@ static int apply_patches(HMODULE engine)
         log_line("applied: %s", p->name);
         applied++;
     }
+    read_coalesce_threshold();
+    if (coalesce_threshold <= 0) {
+        log_line("coalesce_threshold=0: trace update coalescing off");
+    } else if (install_append_hook(base)) {
+        log_line("applied: coalesce superseded trace updates when the UI event queue has >= %ld events",
+                 coalesce_threshold);
+        applied++;
+    }
     return applied;
 }
 
@@ -204,7 +465,9 @@ static int patching_disabled(void)
 {
     char v[8];
     DWORD n = GetEnvironmentVariableA("STONEHEARTH_PATCH_DISABLE", v, sizeof(v));
-    return n > 0 && n < sizeof(v) && v[0] == '1';
+    if (n > 0 && n < sizeof(v)) return v[0] == '1';
+    if (!ini_path[0]) init_ini_path();
+    return ini_path[0] && GetPrivateProfileIntW(L"patch", L"disable", 0, ini_path) == 1;
 }
 
 static void try_patch(void)
@@ -217,11 +480,11 @@ static void try_patch(void)
         return;   /* done once already */
     }
     if (patching_disabled()) {
-        log_line("STONEHEARTH_PATCH_DISABLE=1: proxy only, no patches");
+        log_line("patches disabled (STONEHEARTH_PATCH_DISABLE=1 or disable=1 in stonehearth_patch.ini): proxy only");
         return;
     }
     patches_applied = apply_patches(engine);
-    log_line("%ld of %d patches active", patches_applied, COUNT(byte_patches));
+    log_line("%ld of %d patches active", patches_applied, COUNT(byte_patches) + 1);
 }
 
 /* Exported for tests: number of patches applied, -1 if not tried yet. */

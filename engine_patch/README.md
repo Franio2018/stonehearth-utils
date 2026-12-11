@@ -6,9 +6,7 @@ Nothing on disk is modified apart from adding `version.dll` to the game folder.
 | patch | problem | fix |
 |---|---|---|
 | ReadResponse | A UI response of 2 GB or more makes `radiant::chromium::Response::ReadResponse` compute a negative "bytes left". `memcpy` then gets it as a ~18 EB length, overruns CEF's 32 KB buffer and the game crashes (the 2026-12-10 and 2026-12-11 crash dumps). | one byte: `CMOVGE` -> `CMOVAE` (compare unsigned) at rva `0x29F097` |
-
-Planned: merging queued trace updates per call in the UI event queue, so
-`radiant:get_events` responses cannot grow to gigabytes while the UI stalls.
+| Coalesce trace updates | The UI long-polls `radiant:get_events`. The engine appends every event for the UI session to one JSON array (`FUN_181108ea0`), and every trace update carries the full JSON of the traced object. When the UI stalls, the array grows by every update of every trace and the next response reaches gigabytes (the +4..11 GB spikes before the crashes). | hook on the append (its jump thunk at rva `0x3689F` is redirected). Once the session queue holds >= 512 events, a new `radiant_call_progress` event drops the older queued progress event of the same `call_id`. Only the latest state of each trace is kept, and other events and their order are untouched. Below the threshold nothing changes. |
 
 ## Install / remove
 
@@ -40,3 +38,16 @@ Against the real `stonehearthd.dll` mapped without running its code
 - different build (changed timestamp): refused;
 - in every case `GetFileVersionInfoSizeW` through the proxy returns the same
   as the system `version.dll`.
+
+Coalescing, with the engine fully loaded in a test process and event queues
+built by the engine's own libjson functions, in the same shape as
+`FUN_181108ea0` builds them:
+- threshold 4, events `P1:1 P2:1 P3:1 D9:1 P1:2 P2:2 P5:1 P1:3` -> `P3:1 D9:1 P2:2 P5:1 P1:3`
+  (older progress of calls 1 and 2 dropped, the done event and the order kept);
+- threshold 100: unchanged;
+- 150,000 updates of 100 calls: the queue stays at 100 events and private memory
+  stays flat (33 -> 33 MB; without coalescing 33 -> 251 MB), so dropped events are
+  freed completely.
+Not covered outside the game: the session lookup inside the hook (the real
+UI reactor) and the redirected thunk under real calls. Test in game with a low
+`coalesce_threshold` (e.g. 8) so coalescing runs during normal play.
