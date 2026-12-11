@@ -144,9 +144,17 @@ static volatile LONG patches_applied = -1;   /* -1 not tried, else number applie
  * next response reaches gigabytes (the +4..11 GB spikes and the crashes).
  *
  * Once a session's queue has at least `coalesce_threshold` events (the UI is
- * not keeping up), appending a progress event for a call drops the older
- * queued progress event of the same call: only the latest state is kept.
- * Below the threshold nothing changes.
+ * not keeping up), appending a progress event for a call replaces the older
+ * queued progress event of the same call: the new event takes the old one's
+ * place in the queue and the old one is freed, so only the latest state is
+ * kept. Below the threshold nothing changes.
+ *
+ * This must cost O(1) per append. The first version walked back through the
+ * queue to find the older event; with thousands of events queued that took
+ * a whole thread in game (43% of CPU samples) and slowed the UI further.
+ * Now a direct-mapped table remembers where each call's last progress event
+ * is. Entries are only hints, checked on use, so a stale one (queue drained,
+ * slot taken by another call) just means that update is not coalesced.
  *
  * libjson layout in this engine (checked with the engine's own functions
  * in a test harness):
@@ -241,11 +249,31 @@ static int progress_call_id(void *holder, double *call_id)
     return 1;
 }
 
-/* If the queue is long and its last event is a progress event, drop the
- * previous progress event of the same call. Returns 1 if one was dropped. */
+/* Where the last queued progress event of a call is: queue (array internal
+ * node), call_id and index. Hints only, see above. */
+#define SLOT_BITS 16
+typedef struct {
+    void *queue;
+    double call_id;
+    LONG index;
+} QueueSlot;
+static QueueSlot queue_slots[1 << SLOT_BITS];
+
+static QueueSlot *slot_for(void *queue, double call_id)
+{
+    unsigned long long h = (unsigned long long)(long long)call_id;
+    h ^= (unsigned long long)(UINT_PTR)queue >> 4;
+    h *= 0x9E3779B97F4A7C15ull;
+    return &queue_slots[h >> (64 - SLOT_BITS)];
+}
+
+/* Called right after a progress event was appended. If the queue is long and
+ * the same call already has a progress event queued, the new event replaces
+ * it in place. Returns 1 if an older event was dropped. O(1). */
 static int coalesce_queue(void *array_internal, LONG threshold)
 {
     JsonChildren *ch;
+    QueueSlot *s;
     double cid, other;
     LONG j, n;
     void *victim;
@@ -256,19 +284,23 @@ static int coalesce_queue(void *array_internal, LONG threshold)
     ch = JI_CHILDREN(array_internal);
     if (!ch || !ch->array) return 0;
     n = (LONG)ch->size;
-    if (n < threshold || n < 2) return 0;
-    if (!progress_call_id(ch->array[n - 1], &cid)) return 0;
-    for (j = n - 2; j >= 0; j--) {
-        if (progress_call_id(ch->array[j], &other) && other == cid) {
-            victim = ch->array[j];
-            memmove(&ch->array[j], &ch->array[j + 1], (size_t)(n - 1 - j) * sizeof(void *));
-            ch->array[n - 1] = NULL;
-            ch->size = (DWORD)(n - 1);
-            node_release(victim);
-            op_delete(victim);
-            return 1;
-        }
+    if (n < 1 || !progress_call_id(ch->array[n - 1], &cid)) return 0;
+    s = slot_for(array_internal, cid);
+    j = s->index;
+    if (n >= threshold && n >= 2 && s->queue == array_internal && s->call_id == cid
+            && j >= 0 && j < n - 1
+            && progress_call_id(ch->array[j], &other) && other == cid) {
+        victim = ch->array[j];
+        ch->array[j] = ch->array[n - 1];   /* the newest state takes the old one's place */
+        ch->array[n - 1] = NULL;
+        ch->size = (DWORD)(n - 1);
+        node_release(victim);
+        op_delete(victim);
+        return 1;                          /* the slot still points at j */
     }
+    s->queue = array_internal;
+    s->call_id = cid;
+    s->index = n - 1;
     return 0;
 }
 
