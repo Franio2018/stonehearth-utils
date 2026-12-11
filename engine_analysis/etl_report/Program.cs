@@ -121,6 +121,10 @@ static class EtlReport
         var threadEngine = new Dictionary<int, long>();
         long total = 0, ipFirst = 0, ipLast = 0;
         var seen = new HashSet<string>();
+        // per thread: module exclusive, engine function exclusive / inclusive
+        var tModExcl = new Dictionary<int, Dictionary<string, long>>();
+        var tFnExcl = new Dictionary<int, Dictionary<string, long>>();
+        var tFnIncl = new Dictionary<int, Dictionary<string, long>>();
 
         foreach (var s in samples)
         {
@@ -134,7 +138,8 @@ static class EtlReport
             long rva = img == null ? 0 : ip - img.AddressRange.BaseAddress.Value;
             var (engine, label) = Label(img, rva);
             Add(modExcl, engine ? "[" + Module + "]" : label);
-            if (engine) { Add(fnExcl, label); Add(threadEngine, tid); }
+            AddT(tModExcl, tid, engine ? "[" + Module + "]" : label);
+            if (engine) { Add(fnExcl, label); Add(threadEngine, tid); AddT(tFnExcl, tid, label); }
 
             seen.Clear();
             var frames = s.Stack?.Frames;
@@ -150,8 +155,20 @@ static class EtlReport
                 var (e, l) = Label(f.Image, f.RelativeVirtualAddress.Value);
                 string mod = e ? "[" + Module + "]" : l;
                 if (seen.Add("m" + mod)) Add(modIncl, mod);
-                if (e && seen.Add(l)) Add(fnIncl, l);
+                if (e && seen.Add(l)) { Add(fnIncl, l); AddT(tFnIncl, tid, l); }
             }
+        }
+
+        var busiest = threads.OrderByDescending(kv => kv.Value).Take(ThreadDetail).Select(kv => kv.Key).ToList();
+        foreach (int tid in busiest)
+        {
+            var fe = tFnExcl.GetValueOrDefault(tid) ?? new();
+            var fi = tFnIncl.GetValueOrDefault(tid) ?? new();
+            long tt = Get(threads, tid);
+            WriteTable(Path.Combine(outDir, $"cpu_thread_{tid}_functions.tsv"),
+                "function\texclusive\texclusive_pct_of_thread\tinclusive\tinclusive_pct_of_thread",
+                fe.Keys.Union(fi.Keys).OrderByDescending(k => Get(fi, k)).Select(k =>
+                    $"{k}\t{Get(fe, k)}\t{Pct(Get(fe, k), tt)}\t{Get(fi, k)}\t{Pct(Get(fi, k), tt)}"));
         }
 
         WriteTable(Path.Combine(outDir, "cpu_modules.tsv"), "module\texclusive\texclusive_pct\tinclusive\tinclusive_pct",
@@ -179,8 +196,32 @@ static class EtlReport
         sb.AppendLine("-- busiest threads (samples %, engine-exclusive samples)");
         foreach (var kv in threads.OrderByDescending(kv => kv.Value).Take(8))
             sb.AppendLine($"  {Pct(kv.Value, total),6}  tid {kv.Key}  engine {Get(threadEngine, kv.Key)}");
+        foreach (int tid in busiest)
+        {
+            long tt = Get(threads, tid);
+            var me = tModExcl.GetValueOrDefault(tid) ?? new();
+            var fe = tFnExcl.GetValueOrDefault(tid) ?? new();
+            var fi = tFnIncl.GetValueOrDefault(tid) ?? new();
+            sb.AppendLine($"-- thread {tid}: {tt} samples ({Pct(tt, total)}% of the process); percentages below are of this thread");
+            sb.AppendLine("   modules (exclusive): " + string.Join(", ",
+                me.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{kv.Key} {Pct(kv.Value, tt)}")));
+            sb.AppendLine("   engine functions by exclusive time:");
+            foreach (var kv in fe.OrderByDescending(kv => kv.Value).Take(15))
+                sb.AppendLine($"     {Pct(kv.Value, tt),6}  incl {Pct(Get(fi, kv.Key), tt),6}  {kv.Key}");
+            sb.AppendLine("   engine functions by inclusive time:");
+            foreach (var kv in fi.OrderByDescending(kv => kv.Value).Take(25))
+                sb.AppendLine($"     {Pct(kv.Value, tt),6}  excl {Pct(Get(fe, kv.Key), tt),6}  {kv.Key}");
+        }
         sb.AppendLine();
         return sb.ToString();
+    }
+
+    const int ThreadDetail = 4;   // threads that get their own function breakdown
+
+    static void AddT(Dictionary<int, Dictionary<string, long>> d, int tid, string k)
+    {
+        if (!d.TryGetValue(tid, out var m)) d[tid] = m = new Dictionary<string, long>();
+        Add(m, k);
     }
 
     // ------------------------------------------------------------------ heap
