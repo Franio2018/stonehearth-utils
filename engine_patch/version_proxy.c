@@ -250,21 +250,46 @@ static int progress_call_id(void *holder, double *call_id)
 }
 
 /* Where the last queued progress event of a call is: queue (array internal
- * node), call_id and index. Hints only, see above. */
-#define SLOT_BITS 16
+ * node), call_id and index. Hints only, see above. 4-way set associative
+ * (16384 sets of 4, least recently used way replaced): a direct-mapped table
+ * let two calls sharing a slot evict each other on every update, so about 5%
+ * of updates were never coalesced (3,300 live calls, 2026-12-11). */
+#define SET_BITS 14
+#define WAYS 4
 typedef struct {
     void *queue;
     double call_id;
     LONG index;
+    unsigned long stamp;
 } QueueSlot;
-static QueueSlot queue_slots[1 << SLOT_BITS];
+static QueueSlot queue_slots[(1 << SET_BITS) * WAYS];
+static unsigned long slot_clock;
 
-static QueueSlot *slot_for(void *queue, double call_id)
+static QueueSlot *slot_set(void *queue, double call_id)
 {
     unsigned long long h = (unsigned long long)(long long)call_id;
     h ^= (unsigned long long)(UINT_PTR)queue >> 4;
     h *= 0x9E3779B97F4A7C15ull;
-    return &queue_slots[h >> (64 - SLOT_BITS)];
+    return &queue_slots[(h >> (64 - SET_BITS)) * WAYS];
+}
+
+static QueueSlot *slot_find(QueueSlot *set, void *queue, double call_id)
+{
+    int w;
+    for (w = 0; w < WAYS; w++) {
+        if (set[w].queue == queue && set[w].call_id == call_id) return &set[w];
+    }
+    return NULL;
+}
+
+static QueueSlot *slot_victim(QueueSlot *set)
+{
+    int w, best = 0;
+    for (w = 0; w < WAYS; w++) {
+        if (!set[w].queue) return &set[w];
+        if (set[w].stamp < set[best].stamp) best = w;
+    }
+    return &set[best];
 }
 
 /* Optional trace statistics (trace_stats=<seconds> in the ini, 0 = off): every
@@ -337,7 +362,7 @@ static void stats_note(double call_id, LONG queue_length)
 static int coalesce_queue(void *array_internal, LONG threshold)
 {
     JsonChildren *ch;
-    QueueSlot *s;
+    QueueSlot *set, *s;
     double cid, other;
     LONG j, n;
     void *victim;
@@ -350,22 +375,28 @@ static int coalesce_queue(void *array_internal, LONG threshold)
     n = (LONG)ch->size;
     if (n < 1 || !progress_call_id(ch->array[n - 1], &cid)) return 0;
     if (trace_stats_seconds > 0) stats_note(cid, n);
-    s = slot_for(array_internal, cid);
-    j = s->index;
-    if (n >= threshold && n >= 2 && s->queue == array_internal && s->call_id == cid
-            && j >= 0 && j < n - 1
-            && progress_call_id(ch->array[j], &other) && other == cid) {
-        victim = ch->array[j];
-        ch->array[j] = ch->array[n - 1];   /* the newest state takes the old one's place */
-        ch->array[n - 1] = NULL;
-        ch->size = (DWORD)(n - 1);
-        node_release(victim);
-        op_delete(victim);
-        return 1;                          /* the slot still points at j */
+    set = slot_set(array_internal, cid);
+    s = slot_find(set, array_internal, cid);
+    if (s) {
+        j = s->index;
+        if (n >= threshold && n >= 2 && j >= 0 && j < n - 1
+                && progress_call_id(ch->array[j], &other) && other == cid) {
+            victim = ch->array[j];
+            ch->array[j] = ch->array[n - 1];   /* the newest state takes the old one's place */
+            ch->array[n - 1] = NULL;
+            ch->size = (DWORD)(n - 1);
+            node_release(victim);
+            op_delete(victim);
+            s->stamp = ++slot_clock;           /* the slot still points at j */
+            return 1;
+        }
+    } else {
+        s = slot_victim(set);
     }
     s->queue = array_internal;
     s->call_id = cid;
     s->index = n - 1;
+    s->stamp = ++slot_clock;
     return 0;
 }
 
