@@ -16,14 +16,19 @@
 -- ACE fixed the restock part on GitHub on 2026-12-09 (commit 375d2ca1, not on
 -- the Workshop yet); the harvest field one is still open.
 --
--- Each patch first checks that it sees the leaking code and otherwise leaves
--- it alone, so on a fixed ACE it does nothing:
+-- The game's Lua sandbox has no debug.getupvalue, so the patches look at what
+-- the code does, not inside closures. Each one first checks that it sees the
+-- leaking behaviour and otherwise leaves the code alone, so on a fixed ACE it
+-- does nothing:
 --  1. harvest field: ACE's start_thinking still runs, but its filter is kept
---     once per owner (filter_from_key) and reused. The closure captures only
---     the owner, which is checked before patching.
---  2. NearbyItemSearch: given the old best_filter_fn, search with the shared
---     storage filter it wraps and apply the full closure to each result, so
---     the items chosen are the same.
+--     once per owner (filter_from_key) and reused. Before patching, filters
+--     made for two farmers of the same owner must answer alike on a set of
+--     test items, i.e. the filter depends on the owner only.
+--  2. NearbyItemSearch: RestockDirector:_get_next_restockable_item returns the
+--     shared storage filter just before the errand builds best_filter_fn
+--     around it and starts the search. The search then runs on that shared
+--     filter and applies best_filter_fn to each result, so the items chosen
+--     are the same.
 --  3. RestockDirector: tostring(director) is 'player:type', the key ACE now
 --     uses, and destroy() also drops the storage fullness listeners (both
 --     from 375d2ca1).
@@ -35,7 +40,7 @@ spatial_cache_fix = {}
 local stats = {
    harvest_reused = 0,        -- harvest field thinks served with the shared filter
    nearby_unwrapped = 0,      -- restock searches moved onto the shared storage filter
-   nearby_rejected = 0,       -- results the full best_filter_fn turned down
+   nearby_rejected = 0,       -- results the errand's own best_filter_fn turned down
    directors_created = 0,     -- RestockDirector instances (ACE watchdog reboots show here)
    listeners_dropped = 0,     -- fullness listeners released by destroy()
 }
@@ -43,24 +48,6 @@ local harvest_owners = {}     -- owner -> true, filters registered so far
 
 local function write(format, ...)
    radiant.log.write('spatial_cache_fix', 0, '[spatial_cache_fix] ' .. format, ...)
-end
-
--- name -> { value = v } for each upvalue of fn (a wrapper, since v may be nil)
-local function upvalues(fn)
-   local result = {}
-   if type(debug) ~= 'table' or type(debug.getupvalue) ~= 'function' then
-      return nil
-   end
-   local i = 1
-   while true do
-      local name, value = debug.getupvalue(fn, i)
-      if name == nil then
-         break
-      end
-      result[name] = { value = value }
-      i = i + 1
-   end
-   return result
 end
 
 local function count_keys(t)
@@ -73,6 +60,35 @@ end
 
 -- 1. Harvest field ------------------------------------------------------------
 
+local HARVESTABLE = 'stonehearth:farmer:field_layer:harvestable'
+
+-- Items to tell filters apart: two owners x three uris x field enabled,
+-- disabled or missing.
+local function harvest_test_items()
+   local items = {}
+   for _, owner in ipairs({ 'spatial_cache_fix_a', 'spatial_cache_fix_b' }) do
+      for _, uri in ipairs({ HARVESTABLE, 'stonehearth:farmer:field_layer:plantable', 'stonehearth:resources:wood:oak_log' }) do
+         for _, state in ipairs({ 'on', 'off', 'none' }) do
+            local field = state ~= 'none' and { is_harvest_enabled = function() return state == 'on' end } or nil
+            local layer = { get_farmer_field = function() return field end }
+            local id = #items + 1
+            items[id] = {
+               get_id = function() return id end,
+               get_player_id = function() return owner end,
+               get_uri = function() return uri end,
+               get_component = function(_, name)
+                  if name == 'stonehearth:farmer_field_layer' then
+                     return layer
+                  end
+                  return nil
+               end,
+            }
+         end
+      end
+   end
+   return items
+end
+
 local function patch_harvest_field()
    local factory = radiant.mods.require('stonehearth.ai.actions.harvest_field_action')
    local HarvestField = type(factory) == 'table' and factory._base_action
@@ -81,35 +97,46 @@ local function patch_harvest_field()
    end
    local original = HarvestField.start_thinking
 
-   -- Run the original on stand-ins to see what it produces.
-   local function sample(owner)
+   -- Run the original for stand-in farmers and look at the filters it makes.
+   local function sample(owner, entity_id)
       local out
       local fake_ai = { set_think_output = function(_, o) out = o end }
-      local fake_entity = { get_player_id = function() return owner end }
+      local fake_entity = {
+         get_player_id = function() return owner end,
+         get_id = function() return entity_id end,
+      }
       original(HarvestField, fake_ai, fake_entity, {})
-      return out
-   end
-   local ok, a = pcall(sample, 'spatial_cache_fix_owner')
-   local ok2, b = pcall(sample, 'spatial_cache_fix_owner')
-   if not ok or not ok2 then
-      return 'not patched: unknown start_thinking (' .. tostring(ok and b or a) .. ')'
-   end
-   if type(a) ~= 'table' or type(a.filter_fn) ~= 'function' or type(b) ~= 'table' then
-      return 'not patched: start_thinking gives no filter_fn'
-   end
-   if a.filter_fn == b.filter_fn then
-      return 'not patched: start_thinking already shares its filter'
-   end
-   local up = upvalues(a.filter_fn)
-   if not up then
-      return 'not patched: debug.getupvalue unavailable'
-   end
-   if count_keys(up) ~= 1 or not up.owner or up.owner.value ~= 'spatial_cache_fix_owner' then
-      local names = {}
-      for name in pairs(up) do
-         names[#names + 1] = name
+      if type(out) ~= 'table' or type(out.filter_fn) ~= 'function' then
+         error('start_thinking gives no filter_fn')
       end
-      return 'not patched: filter captures more than the owner (' .. table.concat(names, ', ') .. ')'
+      return out.filter_fn
+   end
+   local ok, result = pcall(function()
+         local a = sample('spatial_cache_fix_a', 1)
+         local b = sample('spatial_cache_fix_a', 2)
+         if a == b then
+            return 'not patched: start_thinking already shares its filter'
+         end
+         local answers_a, answers_b, seen = {}, {}, {}
+         for i, item in ipairs(harvest_test_items()) do
+            answers_a[i] = a(item) and 'y' or 'n'
+            answers_b[i] = b(item) and 'y' or 'n'
+            seen[answers_a[i]] = true
+         end
+         local sa, sb = table.concat(answers_a), table.concat(answers_b)
+         if sa ~= sb then
+            return 'not patched: filters of two farmers of one owner differ (' .. sa .. ' / ' .. sb .. ')'
+         end
+         if not (seen.y and seen.n) then
+            return 'not patched: unexpected filter answers ' .. sa
+         end
+         return nil
+      end)
+   if not ok then
+      return 'not patched: unknown start_thinking (' .. tostring(result) .. ')'
+   end
+   if result then
+      return result
    end
 
    function HarvestField:start_thinking(ai, entity, args)
@@ -138,46 +165,47 @@ local function patch_harvest_field()
    return 'patched'
 end
 
--- 2. NearbyItemSearch -----------------------------------------------------------
+-- 2 + 3. RestockDirector and NearbyItemSearch -----------------------------------
 
--- The old restock_director builds, per errand:
---    local best_filter_fn = function(item)
---       if self:_is_higher_priority_for_item(item, search_src_entity, storage_priority) then
---          return filter_fn(item)
---       ...
--- where filter_fn is the storage filter shared through filter_from_key.
-local function shared_filter_of(filter_fn)
-   if type(filter_fn) ~= 'function' then
-      return nil
-   end
-   local up = upvalues(filter_fn)
-   if up and up.storage_priority and up.search_src_entity and up.filter_fn
-         and type(up.filter_fn.value) == 'function' then
-      return up.filter_fn.value
-   end
-   return nil
-end
+-- Set by _get_next_restockable_item, used by the NearbyItemSearch that the same
+-- _generate_next_errand call creates right after it.
+local pending = nil   -- { covered = director._covered_items, filter_fn = shared storage filter }
 
-local function patch_nearby_item_search()
+local function patch_nearby_item_search(RestockDirector)
    local NearbyItemSearch = radiant.mods.require('stonehearth.services.server.inventory.nearby_item_search')
    if type(NearbyItemSearch) ~= 'table' or type(NearbyItemSearch.__init) ~= 'function'
          or type(NearbyItemSearch._add_result) ~= 'function' then
       return 'not patched: NearbyItemSearch not found'
    end
-   if not upvalues(NearbyItemSearch.__init) then
-      return 'not patched: debug.getupvalue unavailable'
+   if type(RestockDirector) ~= 'table' or type(RestockDirector._get_next_restockable_item) ~= 'function' then
+      return 'not patched: RestockDirector:_get_next_restockable_item not found'
    end
+
+   local original_next = RestockDirector._get_next_restockable_item
+   function RestockDirector:_get_next_restockable_item(...)
+      local target_item, best_storage, filter_fn = original_next(self, ...)
+      if target_item ~= nil and type(filter_fn) == 'function' then
+         pending = { covered = rawget(self, '_covered_items'), filter_fn = filter_fn }
+      else
+         pending = nil
+      end
+      return target_item, best_storage, filter_fn
+   end
+
    local original_init = NearbyItemSearch.__init
    local original_add_result = NearbyItemSearch._add_result
 
-   function NearbyItemSearch:__init(player_id, src_entity, filter_fn, ...)
-      local shared = shared_filter_of(filter_fn)
-      if shared then
+   function NearbyItemSearch:__init(player_id, src_entity, filter_fn, inclusion_filter_fn, exclusion_filter, ...)
+      local p = pending
+      pending = nil
+      if p and p.covered ~= nil and exclusion_filter == p.covered
+            and type(filter_fn) == 'function' and filter_fn ~= p.filter_fn then
+         -- The old errand's best_filter_fn: priority check, then the shared filter.
          self._spatial_cache_fix_full_filter = filter_fn
-         filter_fn = shared
+         filter_fn = p.filter_fn
          stats.nearby_unwrapped = stats.nearby_unwrapped + 1
       end
-      return original_init(self, player_id, src_entity, filter_fn, ...)
+      return original_init(self, player_id, src_entity, filter_fn, inclusion_filter_fn, exclusion_filter, ...)
    end
 
    function NearbyItemSearch:_add_result(item)
@@ -191,10 +219,7 @@ local function patch_nearby_item_search()
    return 'patched'
 end
 
--- 3. RestockDirector ----------------------------------------------------------
-
-local function patch_restock_director()
-   local RestockDirector = radiant.mods.require('stonehearth.services.server.inventory.restock_director')
+local function patch_restock_director(RestockDirector)
    if type(RestockDirector) ~= 'table' or type(RestockDirector.__init) ~= 'function'
          or type(RestockDirector.destroy) ~= 'function' then
       return 'not patched: RestockDirector not found'
@@ -247,8 +272,8 @@ end
 
 -- Startup -----------------------------------------------------------------------
 
-local function run_patch(name, fn)
-   local ok, result = pcall(fn)
+local function run_patch(name, fn, ...)
+   local ok, result = pcall(fn, ...)
    if not ok then
       result = 'not patched: ' .. tostring(result)
    end
@@ -258,9 +283,13 @@ end
 -- Fires after stonehearth's own 'radiant:init' handler has created the services
 -- (harvest_field_action reads stonehearth.farming when it is loaded).
 radiant.events.listen(spatial_cache_fix, 'radiant:init', function()
+      local ok, RestockDirector = pcall(radiant.mods.require, 'stonehearth.services.server.inventory.restock_director')
+      if not ok then
+         RestockDirector = nil
+      end
       run_patch('harvest field', patch_harvest_field)
-      run_patch('nearby item search', patch_nearby_item_search)
-      run_patch('restock director', patch_restock_director)
+      run_patch('nearby item search', patch_nearby_item_search, RestockDirector)
+      run_patch('restock director', patch_restock_director, RestockDirector)
       radiant.set_realtime_interval('spatial_cache_fix report', REPORT_MINUTES * 60 * 1000, function()
             write('last %dm: harvest thinks on shared filter %d (owners %d), restock searches on shared filter %d (results rejected %d), restock directors created %d, fullness listeners dropped %d',
                   REPORT_MINUTES, stats.harvest_reused, count_keys(harvest_owners), stats.nearby_unwrapped,
