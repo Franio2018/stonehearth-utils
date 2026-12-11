@@ -119,7 +119,7 @@ static class EtlReport
         var fnIncl = new Dictionary<string, long>();
         var threads = new Dictionary<int, long>();
         var threadEngine = new Dictionary<int, long>();
-        long total = 0;
+        long total = 0, ipFirst = 0, ipLast = 0;
         var seen = new HashSet<string>();
 
         foreach (var s in samples)
@@ -139,6 +139,11 @@ static class EtlReport
             seen.Clear();
             var frames = s.Stack?.Frames;
             if (frames == null) continue;
+            if (frames.Count > 0)
+            {
+                if (frames[0].HasValue && frames[0].Address.Value == ip) ipFirst++;
+                else if (frames[frames.Count - 1].HasValue && frames[frames.Count - 1].Address.Value == ip) ipLast++;
+            }
             foreach (var f in frames)
             {
                 if (!f.HasValue) continue;
@@ -161,6 +166,7 @@ static class EtlReport
 
         var sb = new StringBuilder();
         sb.AppendLine($"== CPU: pid {pid}, {total} samples (~1 ms each)");
+        sb.AppendLine($"  stack order check: sampled address is the first frame in {ipFirst} samples, the last frame in {ipLast}");
         sb.AppendLine("-- modules (exclusive % / inclusive %)");
         foreach (var k in modExcl.OrderByDescending(kv => kv.Value).Take(12).Select(kv => kv.Key))
             sb.AppendLine($"  {Pct(Get(modExcl, k), total),6}  {Pct(Get(modIncl, k), total),6}  {k}");
@@ -204,6 +210,19 @@ static class EtlReport
         var modules = new Dictionary<string, Site>();
         long totalBytes = 0, totalNew = 0, noStack = 0;
 
+        // Frame order is not documented. Decide it from the thread-start frames:
+        // every thread begins in ntdll (RtlUserThreadStart) then kernel32
+        // (BaseThreadInitThunk), so [ntdll, kernel32, ...] is root-first and
+        // [..., kernel32, ntdll] is innermost-first.
+        int rootFirst = 0, topFirst = 0;
+        foreach (var a in last.Allocations.Take(50000))
+        {
+            var o = Orientation(FrameLabels(a, images));
+            if (o > 0) rootFirst++; else if (o < 0) topFirst++;
+        }
+        bool defaultRootFirst = rootFirst >= topFirst;
+        int guessed = 0;
+
         foreach (var a in last.Allocations)
         {
             long size = a.Size.Bytes;
@@ -213,6 +232,9 @@ static class EtlReport
 
             var labels = FrameLabels(a, images);
             if (labels.Count == 0) noStack++;
+            int orientation = Orientation(labels);
+            if (orientation == 0) guessed++;
+            if (orientation > 0 || (orientation == 0 && defaultRootFirst)) labels.Reverse();   // now innermost first
             // site: first frame that is not inside a generic allocator
             string site = "[no stack]";
             var chain = new List<string>();
@@ -222,7 +244,7 @@ static class EtlReport
                 if (engine && IsGenericAllocator(label)) continue;
                 if (chain.Count == 0) site = label;
                 if (chain.Count == 0 || chain[^1] != label) chain.Add(label);
-                if (chain.Count == 4) break;
+                if (chain.Count == ChainLength) break;
             }
             string mod = site.StartsWith('[') ? site : "[" + Module + "]";
             Bump(sites, site, size, isNew);
@@ -240,17 +262,29 @@ static class EtlReport
         var sb = new StringBuilder();
         sb.AppendLine($"== heap: snapshots #{first.Index} and #{last.Index} of pid {last.ProcessId}, {(last.Timestamp - first.Timestamp).TotalSeconds:F0} s apart");
         sb.AppendLine($"  tracked allocations alive in #{last.Index}: {last.Allocations.Count} = {Mb(totalBytes)}; new since #{first.Index} and still alive: {Mb(totalNew)}; without stack: {noStack}");
+        sb.AppendLine($"  stack order (sample of 50000): root-first {rootFirst}, innermost-first {topFirst}; undecided stacks treated as {(defaultRootFirst ? "root-first" : "innermost-first")}: {guessed}");
         sb.AppendLine("-- modules by new bytes");
         foreach (var kv in modules.OrderByDescending(kv => kv.Value.NewBytes).Take(10))
             sb.AppendLine($"  new {Mb(kv.Value.NewBytes),10}  alive {Mb(kv.Value.Bytes),10}  {kv.Key}");
         sb.AppendLine("-- allocation sites by new bytes (leak candidates)");
         foreach (var kv in sites.OrderByDescending(kv => kv.Value.NewBytes).Take(Top))
             sb.AppendLine($"  new {Mb(kv.Value.NewBytes),10} ({kv.Value.NewCount} allocs)  alive {Mb(kv.Value.Bytes),10}  {kv.Key}");
-        sb.AppendLine("-- call chains by new bytes (site < caller < ...)");
+        sb.AppendLine($"-- call chains by new bytes (allocation site < its caller < ..., up to {ChainLength} frames)");
         foreach (var kv in chains.OrderByDescending(kv => kv.Value.NewBytes).Take(Top))
             sb.AppendLine($"  new {Mb(kv.Value.NewBytes),10}  {kv.Key}");
         sb.AppendLine();
         return sb.ToString();
+    }
+
+    const int ChainLength = 8;
+
+    // +1 root-first, -1 innermost-first, 0 undecided
+    static int Orientation(List<(bool engine, string label)> labels)
+    {
+        int n = labels.Count;
+        if (n >= 3 && labels[0].label == "[ntdll.dll]" && labels[1].label == "[kernel32.dll]") return 1;
+        if (n >= 3 && labels[n - 1].label == "[ntdll.dll]" && labels[n - 2].label == "[kernel32.dll]") return -1;
+        return 0;
     }
 
     static bool IsGenericAllocator(string label) =>
@@ -258,10 +292,10 @@ static class EtlReport
         label.Contains("malloc", StringComparison.OrdinalIgnoreCase) ||
         label.Contains("_Allocate", StringComparison.Ordinal);
 
-    // Frames of an allocation stack, top first, as (is_engine, label).
-    static List<(bool, string)> FrameLabels(IHeapAllocation a, IReadOnlyList<IImage> images)
+    // Frames of an allocation stack in the order the trace gives them, as (is_engine, label).
+    static List<(bool engine, string label)> FrameLabels(IHeapAllocation a, IReadOnlyList<IImage> images)
     {
-        var result = new List<(bool, string)>();
+        var result = new List<(bool engine, string label)>();
         var frames = a.Stack?.Frames;
         if (frames != null && frames.Count > 0)
         {
