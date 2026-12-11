@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Idle Probe",
+      "namespace": "idle_probe",
+      "version": 3
+   },
+   "server_init_script": "file(idle_probe_server)"
+}
