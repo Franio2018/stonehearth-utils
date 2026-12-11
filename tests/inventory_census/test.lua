@@ -11,8 +11,13 @@ local function entity(id, uri, comps, opts)
    return e
 end
 local unit = entity(1, 'hearthling', { ['stonehearth:ai'] = {} }, { loc = {} })
-local stockpile = entity(2, 'stockpile', { ['stonehearth:stockpile'] = {}, ['stonehearth:storage'] = { is_public = function() return true end } })
-local chest = entity(3, 'chest', { ['stonehearth:storage'] = { is_public = function() return true end }, ['stonehearth:entity_forms'] = {} }, { loc = {} })
+local stockpile = entity(2, 'stockpile', {
+   ['stonehearth:stockpile'] = { bounds_contain = function(_, e) return e:get_id() == 16 end },
+   ['stonehearth:storage'] = { is_public = function() return true end, get_num_items = function() return 2 end,
+                               is_full = function() return false end, get_capacity = function() return nil end } })
+local chest = entity(3, 'chest', { ['stonehearth:storage'] = { is_public = function() return true end, get_num_items = function() return 1 end,
+                                   is_full = function() return true end, get_capacity = function() return 8 end },
+                                   ['stonehearth:entity_forms'] = {} }, { loc = {} })
 local backpack = entity(4, 'backpack', { ['stonehearth:storage'] = { is_public = function() return false end } })
 local items, container = {}, {}
 local function add(e, c) items[e:get_id()] = e; container[e:get_id()] = c end
@@ -34,6 +39,8 @@ local inventory = {
    container_for = function(_, e) return container[e:get_id()] end,
    item_count = function() return 11 end,
    get_capacity = function() return 4500 end,
+   get_all_stockpiles = function() return { [2] = stockpile } end,
+   get_all_public_storage = function() return { [2] = stockpile, [3] = chest } end,
 }
 stonehearth = {
    inventory = { _sv = { inventories = { player_1 = inventory, npc = { get_all_items = function() return {} end } } } },
@@ -68,6 +75,8 @@ local want = {
    'stored_stockpile 2 (wood 2) top: oak_log 2', 'stored_public 1 (wood 0) top: bread 1', 'stored_private 1 (wood 0)',
    'ground 1 (wood 1)', 'carried 1 (wood 1)', 'equipped 1 (wood 0) top: sword 1', 'other 1 (wood 1) top: wooden_bed_iconic 1',
    'partly used stacks 1 top: oak_log 1',
+   'stockpiles 1 holding 2 items by their own count; ground items inside a stockpile 1',
+   'public storage: 2 containers, 1 full, 3 items in 8 slots (+1 unlimited)',
 }
 local failed = 0
 for _, w in ipairs(want) do

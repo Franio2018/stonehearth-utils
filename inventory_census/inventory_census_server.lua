@@ -103,6 +103,24 @@ local function census(player_id, inventory)
    for _, cat in ipairs(ORDER) do
       count[cat], wood[cat], uris[cat] = 0, 0, {}
    end
+
+   -- Stockpiles as they see themselves, to cross-check the per-item view.
+   local stockpiles, stockpile_items = {}, 0
+   local ok_sp, all_sp = pcall(function() return inventory:get_all_stockpiles() end)
+   for _, sp in pairs(ok_sp and all_sp or {}) do
+      if sp and sp:is_valid() then
+         local spc = sp:get_component('stonehearth:stockpile')
+         local sc = sp:get_component('stonehearth:storage')
+         if spc then
+            stockpiles[#stockpiles + 1] = spc
+         end
+         if sc and sc.get_num_items then
+            stockpile_items = stockpile_items + (sc:get_num_items() or 0)
+         end
+      end
+   end
+   local ground_in_stockpile = 0
+
    for _, item in pairs(inventory:get_all_items()) do
       total = total + 1
       if not item or not item:is_valid() then
@@ -112,6 +130,15 @@ local function census(player_id, inventory)
          local ok, cat = pcall(classify, inventory, item)
          if not ok then
             cat = 'other'
+         end
+         if cat == 'ground' then
+            for _, spc in ipairs(stockpiles) do
+               local inside_ok, inside = pcall(spc.bounds_contain, spc, item)
+               if inside_ok and inside then
+                  ground_in_stockpile = ground_in_stockpile + 1
+                  break
+               end
+            end
          end
          count[cat] = count[cat] + 1
          uris[cat][uri] = (uris[cat][uri] or 0) + 1
@@ -134,6 +161,30 @@ local function census(player_id, inventory)
       end
    end
    write('  partly used stacks %d top: %s', partial, top_of(partial_uris))
+
+   -- Public storage space: are items on the ground because there is nowhere to put them?
+   local public, full, used, capacity, unlimited = 0, 0, 0, 0, 0
+   local ok_ps, all_ps = pcall(function() return inventory:get_all_public_storage() end)
+   for _, st in pairs(ok_ps and all_ps or {}) do
+      local sc = st and st:is_valid() and st:get_component('stonehearth:storage')
+      if sc then
+         public = public + 1
+         if sc:is_full() then
+            full = full + 1
+         end
+         used = used + (sc:get_num_items() or 0)
+         local cap = sc:get_capacity()
+         if type(cap) == 'number' and cap < 1e6 then
+            capacity = capacity + cap
+         else
+            unlimited = unlimited + 1
+         end
+      end
+   end
+   write('  stockpiles %d holding %d items by their own count; ground items inside a stockpile %d',
+         #stockpiles, stockpile_items, ground_in_stockpile)
+   write('  public storage: %d containers, %d full, %d items in %d slots (+%d unlimited)',
+         public, full, used, capacity, unlimited)
 end
 
 local function run()
