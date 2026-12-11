@@ -9,6 +9,7 @@ session.
 | Mod | What it does |
 |-----|--------------|
 | [trace_leak_fix](trace_leak_fix/) | **The fix.** Patches a UI memory leak in vanilla `RadiantTrace` that piles up duplicate traces of the same entities until the UI process runs out of memory. Works with vanilla and ACE. Details and measurements in [its README](trace_leak_fix/README.md). |
+| [spatial_cache_fix](spatial_cache_fix/) | Needs ACE (Workshop build of 2026-12-08). Stops ACE's restock errands, harvest field thinks and restock watchdog reboots from creating a new engine spatial cache each time. Each cache is never freed and is updated on every mob move, so they cost memory and CPU per move. Checks the code it patches first and does nothing on an ACE that is already fixed. Logs what it did every 5 minutes. |
 | [memory_probe](memory_probe/) | Diagnostic. Logs Lua memory and frame stalls on server and client once a minute to `stonehearth.log`. |
 | [storage_throttle](storage_throttle/) | Experimental, needs ACE. Coalesces public storage updates to at most one every 2 s. Measurements showed little effect, so it is kept only for reference. |
 
