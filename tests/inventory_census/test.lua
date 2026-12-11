@@ -1,0 +1,78 @@
+-- inventory_census on stub entities, Lua 5.1, no debug library. Global: MOD_FILE.
+debug = nil
+local log, timers, inits = {}, {}, {}
+local function entity(id, uri, comps, opts)
+   opts = opts or {}
+   local e = { id = id, uri = uri, comps = comps or {}, loc = opts.loc, parent = opts.parent }
+   function e:get_id() return self.id end
+   function e:get_uri() return self.uri end
+   function e:is_valid() return true end
+   function e:get_component(n) return self.comps[n] end
+   return e
+end
+local unit = entity(1, 'hearthling', { ['stonehearth:ai'] = {} }, { loc = {} })
+local stockpile = entity(2, 'stockpile', { ['stonehearth:stockpile'] = {}, ['stonehearth:storage'] = { is_public = function() return true end } })
+local chest = entity(3, 'chest', { ['stonehearth:storage'] = { is_public = function() return true end }, ['stonehearth:entity_forms'] = {} }, { loc = {} })
+local backpack = entity(4, 'backpack', { ['stonehearth:storage'] = { is_public = function() return false end } })
+local items, container = {}, {}
+local function add(e, c) items[e:get_id()] = e; container[e:get_id()] = c end
+local function stacks(n, max) return { get_stacks = function() return n end, get_max_stacks = function() return max end } end
+add(entity(10, 'oak_log', { ['stonehearth:stacks'] = stacks(60, 60) }), stockpile)
+add(entity(11, 'oak_log', { ['stonehearth:stacks'] = stacks(12, 60) }), stockpile)
+add(entity(12, 'bread', {}), chest)
+add(entity(13, 'berry', {}), backpack)
+add(chest)                                                                                -- placed chest
+add(entity(14, 'workbench', { ['stonehearth:entity_forms'] = {}, ['stonehearth:workshop'] = {} }, { loc = {} }))
+add(entity(15, 'wooden_door', { ['stonehearth:entity_forms'] = {} }, { loc = {} }))
+add(entity(16, 'oak_log', {}, { loc = {} }))                                               -- on the ground
+add(entity(17, 'oak_log', {}, { parent = unit }))                                          -- carried
+add(entity(18, 'sword', { ['stonehearth:equipment_piece'] = { get_owner = function() return unit end } }, { parent = unit }))
+add(entity(19, 'wooden_bed_iconic', { ['stonehearth:iconic_form'] = {} }))                 -- out of world, not stored
+local wood = { oak_log = true, wooden_door = true, chest = true, workbench = true, wooden_bed_iconic = true }
+local inventory = {
+   get_all_items = function() return items end,
+   container_for = function(_, e) return container[e:get_id()] end,
+   item_count = function() return 11 end,
+   get_capacity = function() return 4500 end,
+}
+stonehearth = {
+   inventory = { _sv = { inventories = { player_1 = inventory, npc = { get_all_items = function() return {} end } } } },
+   catalog = { get_catalog_data = function(_, uri) return { materials = wood[uri] and 'wood resource' or 'food' } end },
+}
+radiant = {
+   log = { write = function(_, _, fmt, ...) log[#log + 1] = string.format(fmt, ...) end },
+   events = { listen = function(_, ev, fn) inits[#inits + 1] = fn end },
+   set_realtime_timer = function(_, _, fn) timers[#timers + 1] = fn end,
+   set_realtime_interval = function() end,
+   entities = {
+      get_parent = function(e) return e.parent end,
+      get_world_grid_location = function(e) return e.loc end,
+   },
+   mods = { require = function() error('no') end },
+}
+require = function(path)
+   assert(path == 'stonehearth.lib.entity_forms.entity_forms_lib', path)
+   return { get_forms = function(e)
+      if e:get_component('stonehearth:entity_forms') then return e, nil end
+      return nil
+   end }
+end
+assert(loadfile(MOD_FILE))()
+for _, f in ipairs(inits) do f() end
+timers[1]()
+for _, l in ipairs(log) do print(l) end
+local all = table.concat(log, '\n')
+local want = {
+   'player_1: 11 items (item_count 11, limit 4500), invalid 0, wood total 8',
+   'placed_other 1 (wood 1) top: wooden_door 1', 'placed_storage 1 (wood 1)', 'placed_workshop 1 (wood 1)',
+   'stored_stockpile 2 (wood 2) top: oak_log 2', 'stored_public 1 (wood 0) top: bread 1', 'stored_private 1 (wood 0)',
+   'ground 1 (wood 1)', 'carried 1 (wood 1)', 'equipped 1 (wood 0) top: sword 1', 'other 1 (wood 1) top: wooden_bed_iconic 1',
+   'partly used stacks 1 top: oak_log 1',
+}
+local failed = 0
+for _, w in ipairs(want) do
+   if not all:find(w, 1, true) then failed = failed + 1 print('MISSING: ' .. w) end
+end
+if all:find('npc:', 1, true) then failed = failed + 1 print('empty inventory should be skipped') end
+print(failed == 0 and 'PASS' or ('FAIL ' .. failed))
+return failed
