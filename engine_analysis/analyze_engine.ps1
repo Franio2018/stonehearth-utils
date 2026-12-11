@@ -146,9 +146,17 @@ function Invoke-Headless([string[]]$HeadlessArgs, [string]$LogName) {
     $console = Join-Path $Logs "$LogName-console.log"
     # Ghidra writes to stderr; with 'Stop' Windows PowerShell 5.1 would abort on the first such line.
     $ErrorActionPreference = 'Continue'
-    & $headless @HeadlessArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $console | Where-Object {
-        $_ -match 'REPORT|OutOfMemory|\.java> '
-    } | ForEach-Object { Write-Host "  $_" }
+    # UTF-8 without BOM (Tee-Object in PowerShell 5.1 writes UTF-16, which grep and friends can't read).
+    $writer = New-Object System.IO.StreamWriter($console, $false, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        & $headless @HeadlessArgs 2>&1 | ForEach-Object {
+            $line = "$_"
+            $writer.WriteLine($line)
+            if ($line -match 'REPORT|OutOfMemory|\.java> ') { Write-Host "  $line" }
+        }
+    } finally {
+        $writer.Close()
+    }
     $ErrorActionPreference = 'Stop'
     $text = Get-Content $console -Raw
     if ($text -match 'OutOfMemoryError') { Fail "Ghidra ran out of memory (heap $MaxMem). See $console" }
@@ -168,11 +176,13 @@ if ($text -notmatch 'Save succeeded') { Fail "analysis did not save the project.
 Write-Host ("  analysis took {0:N0} min" -f ((Get-Date) - $started).TotalMinutes)
 
 # ---------------------------------------------------------------- first queries
-function Run-Script([string]$Name, [string[]]$ScriptArgs) {
+function Run-Script([string]$Name, [string[]]$ScriptArgs, [string]$Tag = '') {
     $a = @($Projects, $ProjectName, '-process', $DllName, '-noanalysis', '-readOnly',
         '-scriptPath', $Scripts, '-postScript', $Name) + $ScriptArgs +
         @('-log', (Join-Path $Logs "$ProjectName-run.log"), '-scriptlog', (Join-Path $Logs "$ProjectName-scripts.log"))
-    $t = Invoke-Headless $a "$ProjectName-$($Name -replace '\.java$','')"
+    $logName = "$ProjectName-$($Name -replace '\.java$','')"
+    if ($Tag) { $logName += "-$Tag" }
+    $t = Invoke-Headless $a $logName
     if ($t -match 'SCRIPT ERROR') { Write-Host "  WARNING: $Name reported an error, see logs" -ForegroundColor Yellow }
 }
 
@@ -181,11 +191,12 @@ Run-Script 'FindStringRefs.java' @((Join-Path $Out 'topology_refs'),
     'map_colors', '_colorCounts', 'topology', 'use_topology_service', 'use_reachability_service', 'get_perf_counters')
 
 Step 'C++ classes from RTTI'
-Run-Script 'ExportRtti.java' @((Join-Path $Out 'classes_all.tsv'))
-Run-Script 'ExportRtti.java' @((Join-Path $Out 'classes_topology.tsv'), 'topology')
+Run-Script 'ExportRtti.java' @((Join-Path $Out 'classes_all.tsv')) 'all'
+Run-Script 'ExportRtti.java' @((Join-Path $Out 'classes_topology.tsv'), 'topology') 'topology'
 
 Step 'Virtual methods of the topology classes'
-Run-Script 'Decompile.java' @((Join-Path $Out 'topology_classes'), '0', 'TopologySet', 'ColoringTask')
+# Only polymorphic classes have vftables; TopologySet and ColoringTask have none of their own.
+Run-Script 'Decompile.java' @((Join-Path $Out 'topology_classes'), '0', 'TopologyService', 'TopologySet', 'ColoringTask')
 
 # ---------------------------------------------------------------- pack
 if (-not $SkipPack) {
@@ -202,3 +213,5 @@ Write-Host "  project:  $Projects\$ProjectName.gpr (Ghidra 12.2)"
 Write-Host "  results:  $Out"
 if (-not $SkipPack) { Write-Host "  transfer: $Transfer\stonehearth_ghidra.zip" }
 Write-Host '  Results contain decompiled game code: keep them local, do not commit them.'
+Write-Host "  Moving the project to a PC with another Windows user name (case matters: Franek != franek)?"
+Write-Host "  Set OWNER in projects\$ProjectName.rep\project.prp to that name, or Ghidra refuses to open it."
