@@ -509,6 +509,22 @@ static int is_game_exe(void)
     return lstrcmpiW(name, L"Stonehearth.exe") == 0;
 }
 
+/* CEF starts its helper processes (renderer, GPU, utility) as
+ * Stonehearth.exe --type=...; they load stonehearthd.dll too, but the engine
+ * never runs there. */
+static int is_cef_helper(void)
+{
+    static const WCHAR key[] = L"--type=";
+    const WCHAR *c = GetCommandLineW();
+    int i;
+    for (; c && *c; c++) {
+        for (i = 0; key[i] && c[i] == key[i]; i++) {
+        }
+        if (!key[i]) return 1;
+    }
+    return 0;
+}
+
 /* Fallback if the engine was not visible yet when this DLL loaded: retry
  * for 30 s from a thread (it starts after the loader lock is released). */
 static DWORD WINAPI wait_for_engine(LPVOID arg)
@@ -533,9 +549,14 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         load_real_version();
-        /* Only the game process loads stonehearthd.dll; CEF helper processes
-         * that pick up this DLL just get the proxy. */
-        if (GetModuleHandleW(L"stonehearthd.dll")) {
+        /* Patch only the game process. CEF helper processes are also
+         * Stonehearth.exe and load stonehearthd.dll, but just get the proxy. */
+        if (is_cef_helper()) {
+            if (GetModuleHandleW(L"stonehearthd.dll")) {
+                init_log_path();
+                log_line("CEF helper process (--type=...): proxy only, no patches");
+            }
+        } else if (GetModuleHandleW(L"stonehearthd.dll")) {
             init_log_path();
             log_line("stonehearth patch loaded (proxy version.dll, real one %s)",
                      real_version ? "loaded" : "MISSING");

@@ -37,7 +37,9 @@ The environment variables `STONEHEARTH_COALESCE_THRESHOLD` and
 - Every patch site must hold the original bytes, otherwise no patch is applied
   (all or nothing).
 - All `version.dll` functions are forwarded to `C:\Windows\System32\version.dll`.
-  CEF helper processes that load the DLL only get the forwarding.
+  CEF helper processes (`Stonehearth.exe --type=...`, e.g. the renderer) load
+  `stonehearthd.dll` too, but only get the forwarding; the log says
+  `CEF helper process (--type=...): proxy only, no patches`.
 
 ## Tests (laptop, without running the game)
 
@@ -46,6 +48,8 @@ Against the real `stonehearthd.dll` mapped without running its code
 - original engine: bytes `480f4dc2` -> `480f43c2`, and the append hook installs: status 2;
 - tampered patch site: refused, bytes untouched;
 - `STONEHEARTH_PATCH_DISABLE=1`: proxy only;
+- `--type=renderer` on the command line: bytes untouched after load; without
+  it the patch is in place as soon as the DLL is loaded;
 - different build (changed timestamp): refused;
 - in every case `GetFileVersionInfoSizeW` through the proxy returns the same
   as the system `version.dll`.
