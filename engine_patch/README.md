@@ -14,10 +14,21 @@ Nothing on disk is modified apart from adding `version.dll` to the game folder.
    `zig cc -target x86_64-windows-gnu -shared -O2 -s -o version.dll version_proxy.c`
 2. Copy `version.dll` into the game's `x64` folder (next to `Stonehearth.exe`).
 3. Start the game. Check `x64\stonehearth_patch.log`: it should end with
-   `1 of 1 patches active`.
+   `2 of 2 patches active`. While coalescing works, the log shows
+   `coalesced N superseded trace updates so far` (first time, then every 10,000).
 
-Remove: delete `x64\version.dll`. Keep the DLL but apply no patches: set
-`STONEHEARTH_PATCH_DISABLE=1` in the environment the game starts with.
+Remove: delete `x64\version.dll`.
+
+Settings (optional), `x64\stonehearth_patch.ini`:
+
+```ini
+[patch]
+coalesce_threshold=512   ; queue length where coalescing starts; 0 = off
+disable=0                ; 1 = keep the DLL but apply no patches
+```
+
+The environment variables `STONEHEARTH_COALESCE_THRESHOLD` and
+`STONEHEARTH_PATCH_DISABLE=1` override the file.
 
 ## Safety checks
 
@@ -32,7 +43,7 @@ Remove: delete `x64\version.dll`. Keep the DLL but apply no patches: set
 
 Against the real `stonehearthd.dll` mapped without running its code
 (`LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES)`):
-- original engine: bytes `480f4dc2` -> `480f43c2`, status 1;
+- original engine: bytes `480f4dc2` -> `480f43c2`, and the append hook installs: status 2;
 - tampered patch site: refused, bytes untouched;
 - `STONEHEARTH_PATCH_DISABLE=1`: proxy only;
 - different build (changed timestamp): refused;
