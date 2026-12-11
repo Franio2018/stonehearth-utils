@@ -34,6 +34,27 @@ replaced or destroyed, its whole subtree is destroyed with it. A trace that is
 removed while its tracer is still notifying no longer re-expands (that would
 install traces nobody owns).
 
+## Second bug: engine traces left running (2026-12)
+
+`radiant.trace(uri)` creates a `Tracer` (`radiant/js/radiant/object.js`) whose
+engine call id arrives later, in the reply to a batched
+`radiant:install_traces` request. If the tracer's last trace is destroyed
+before that reply, `removeTrace` sends `radiant:remove_trace(uri, undefined)`.
+The engine cannot match it, so the engine-side trace stays installed for the
+rest of the session and keeps producing updates nobody reads. The slower the
+engine answers, the more traces fall into that window. In a long game at 4x the
+engine's rate of discarded trace updates grew 18-fold in the first hour (to
+about 18,000 a second) while the UI's own tracer count stayed flat, and the
+client's frame rate fell with it.
+
+The mod now makes such a tracer remove its engine trace as soon as the call id
+arrives (`radiant.trace_remove_fix_stats` counts them). Tested in Node against
+the game's own `object.js` with install replies released by hand
+(`tests/trace_leak_fix/remove_race_test.js`): 1000 traces dropped before their
+reply leave 1000 engine traces running in vanilla and none with the mod;
+traces dropped after the reply and tracers shared by two views behave exactly
+as before.
+
 ## Measurements (one modded town, 25 citizens, game left AFK at 1x)
 
 |                                | without fix            | with fix          |
