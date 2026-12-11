@@ -33,8 +33,9 @@ param(
     # Java heap for Ghidra. Default: 16G, or 60% of RAM on smaller machines.
     [string]$MaxMem = '',
     [int]$Cpus = 0,
-    # Keep the analyzers that decompile every function up front (much slower,
-    # slightly better function signatures). Off by default.
+    # Turn on "Decompiler Parameter ID" (off by default for this PE in Ghidra
+    # 12.2): decompiles every function up front for better parameter counts and
+    # types. Hours longer and much more memory. Off by default.
     [switch]$FullAnalysis,
     [switch]$SkipPack
 )
@@ -170,7 +171,7 @@ $importArgs = @($Projects, $ProjectName, '-import', $target, '-overwrite',
     '-scriptPath', $Scripts, '-max-cpu', "$Cpus",
     '-log', (Join-Path $Logs "$ProjectName-import.log"),
     '-scriptlog', (Join-Path $Logs "$ProjectName-scripts.log"))
-if (-not $FullAnalysis) { $importArgs += @('-preScript', 'LightAnalysis.java') }
+$importArgs += @('-preScript', $(if ($FullAnalysis) { 'FullAnalysis.java' } else { 'LightAnalysis.java' }))
 $text = Invoke-Headless $importArgs "$ProjectName-import"
 if ($text -notmatch 'Save succeeded') { Fail "analysis did not save the project. See $Logs" }
 Write-Host ("  analysis took {0:N0} min" -f ((Get-Date) - $started).TotalMinutes)
