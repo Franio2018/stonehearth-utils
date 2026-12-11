@@ -75,7 +75,11 @@ local function report()
          parts[#parts + 1] = string.format('%s %d', list[i].uri, list[i].n)
       end
       write('last %dm %s %d: %s', REPORT_MINUTES, kind, total, table.concat(parts, ', '))
-      counts[kind] = {}
+      -- Clear in place: the factory wrappers hold this same table.
+      local map = counts[kind]
+      for uri in pairs(map) do
+         map[uri] = nil
+      end
    end
 end
 

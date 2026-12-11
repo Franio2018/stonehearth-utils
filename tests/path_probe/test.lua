@@ -17,10 +17,14 @@ for i = 1, 20 do _radiant.sim.create_direct_path_finder(hearthling) end
 for i = 1, 5 do _radiant.sim.create_astar_path_finder(hearthling, 'desc') end
 local r = _radiant.sim.create_item_finder(hearthling, 'ifc', 'd', 'k')
 intervals[1]()
+-- second period: counts must start from zero and still be collected
+for i = 1, 7 do _radiant.sim.create_direct_path_finder(sheep) end
+intervals[1]()
 for _, l in ipairs(log) do print(l) end
 local all = table.concat(log, '\n')
-local ok = made == 96 and r.entity == hearthling
+local ok = made == 103 and r.entity == hearthling
    and all:find('direct 90: stonehearth:animals:sheep 70, stonehearth:male_1 20', 1, true)
    and all:find('astar 5: stonehearth:male_1 5', 1, true) and all:find('item_finder 1: stonehearth:male_1 1', 1, true)
+   and log[#log - 1]:find('direct 7: stonehearth:animals:sheep 7', 1, true) and log[#log - 2]:find('astar 0:', 1, true)
 print(ok and 'PASS' or 'FAIL')
 return ok and 0 or 1
