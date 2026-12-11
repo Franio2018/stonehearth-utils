@@ -26,8 +26,16 @@ an unattended Ghidra analysis of that DLL on a machine with enough RAM
 topology class methods) and packs the Ghidra project for moving to another PC.
 `engine_analysis/PROMPT.md` is a ready prompt for an agent on that machine.
 
+`engine_analysis/record_wpr.ps1` attaches the Windows Performance Recorder to a
+running game: 2 minutes of CPU sampling, then heap stack tracking with two heap
+snapshots 10 minutes apart. Allocations still alive in the second snapshot,
+with the call stacks that made them, are the leak candidates; the CPU samples
+show which engine functions cost the most time. Needs administrator rights
+(one UAC prompt).
+
 The results contain decompiled game code and stay local: nothing from the
-work folder (`%USERPROFILE%e`) belongs in this repository.
+work folder (`%USERPROFILE%
+e`) belongs in this repository.
 
 ## Measurements
 
