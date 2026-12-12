@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "FPS Probe",
+      "namespace": "fps_probe",
+      "version": 3
+   },
+   "client_init_script": "file(fps_probe_client)"
+}
