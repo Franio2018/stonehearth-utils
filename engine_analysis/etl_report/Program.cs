@@ -138,7 +138,10 @@ static class EtlReport
         var fnIncl = new Dictionary<string, long>();
         var threads = new Dictionary<int, long>();
         var threadEngine = new Dictionary<int, long>();
-        long total = 0, ipFirst = 0, ipLast = 0;
+        long total = 0, ipFirst = 0, ipLast = 0, stacked = 0;
+        // samples with a stack, overall and per thread: inclusive % are of these (WPR stops
+        // capturing stacks at "wpr -stop" while sampling goes on until the file is closed)
+        var tStacked = new Dictionary<int, long>();
         var seen = new HashSet<string>();
         // per thread: module exclusive, engine function exclusive / inclusive
         var tModExcl = new Dictionary<int, Dictionary<string, long>>();
@@ -162,7 +165,9 @@ static class EtlReport
 
             seen.Clear();
             var frames = s.Stack?.Frames;
-            if (frames == null) continue;
+            if (frames == null || frames.Count == 0) continue;
+            stacked++;
+            Add(tStacked, tid);
             if (frames.Count > 0)
             {
                 if (frames[0].HasValue && frames[0].Address.Value == ip) ipFirst++;
@@ -183,19 +188,19 @@ static class EtlReport
         {
             var fe = tFnExcl.GetValueOrDefault(tid) ?? new();
             var fi = tFnIncl.GetValueOrDefault(tid) ?? new();
-            long tt = Get(threads, tid);
+            long tt = Get(threads, tid), ts = Get(tStacked, tid);
             WriteTable(Path.Combine(outDir, $"cpu_thread_{tid}_functions.tsv"),
                 "function\texclusive\texclusive_pct_of_thread\tinclusive\tinclusive_pct_of_thread",
                 fe.Keys.Union(fi.Keys).OrderByDescending(k => Get(fi, k)).Select(k =>
-                    $"{k}\t{Get(fe, k)}\t{Pct(Get(fe, k), tt)}\t{Get(fi, k)}\t{Pct(Get(fi, k), tt)}"));
+                    $"{k}\t{Get(fe, k)}\t{Pct(Get(fe, k), tt)}\t{Get(fi, k)}\t{Pct(Get(fi, k), ts)}"));
         }
 
         WriteTable(Path.Combine(outDir, "cpu_modules.tsv"), "module\texclusive\texclusive_pct\tinclusive\tinclusive_pct",
             modExcl.Keys.Union(modIncl.Keys).OrderByDescending(k => Get(modExcl, k)).Select(k =>
-                $"{k}\t{Get(modExcl, k)}\t{Pct(Get(modExcl, k), total)}\t{Get(modIncl, k)}\t{Pct(Get(modIncl, k), total)}"));
+                $"{k}\t{Get(modExcl, k)}\t{Pct(Get(modExcl, k), total)}\t{Get(modIncl, k)}\t{Pct(Get(modIncl, k), stacked)}"));
         WriteTable(Path.Combine(outDir, "cpu_functions.tsv"), "function\texclusive\texclusive_pct\tinclusive\tinclusive_pct",
             fnExcl.Keys.Union(fnIncl.Keys).OrderByDescending(k => Get(fnIncl, k)).Select(k =>
-                $"{k}\t{Get(fnExcl, k)}\t{Pct(Get(fnExcl, k), total)}\t{Get(fnIncl, k)}\t{Pct(Get(fnIncl, k), total)}"));
+                $"{k}\t{Get(fnExcl, k)}\t{Pct(Get(fnExcl, k), total)}\t{Get(fnIncl, k)}\t{Pct(Get(fnIncl, k), stacked)}"));
         WriteTable(Path.Combine(outDir, "cpu_threads.tsv"), "thread_id\tsamples\tpct\tengine_exclusive",
             threads.OrderByDescending(kv => kv.Value).Select(kv =>
                 $"{kv.Key}\t{kv.Value}\t{Pct(kv.Value, total)}\t{Get(threadEngine, kv.Key)}"));
@@ -208,34 +213,35 @@ static class EtlReport
         sb.AppendLine("-- processes in the window (samples, % of all samples)");
         foreach (var kv in procs.OrderByDescending(kv => kv.Value).Take(12))
             sb.AppendLine($"  {kv.Key,-28} {kv.Value,9}  {Pct(kv.Value, allProcs),6}%");
+        sb.AppendLine($"  stacks on {stacked} of {total} samples ({Pct(stacked, total)}%); exclusive % are of all samples, inclusive % of samples with stacks");
         sb.AppendLine($"  stack order check: sampled address is the first frame in {ipFirst} samples, the last frame in {ipLast}");
         sb.AppendLine("-- modules (exclusive % / inclusive %)");
         foreach (var k in modExcl.OrderByDescending(kv => kv.Value).Take(12).Select(kv => kv.Key))
-            sb.AppendLine($"  {Pct(Get(modExcl, k), total),6}  {Pct(Get(modIncl, k), total),6}  {k}");
+            sb.AppendLine($"  {Pct(Get(modExcl, k), total),6}  {Pct(Get(modIncl, k), stacked),6}  {k}");
         sb.AppendLine("-- engine functions by exclusive time (where the CPU was)");
         foreach (var kv in fnExcl.OrderByDescending(kv => kv.Value).Take(Top))
-            sb.AppendLine($"  {Pct(kv.Value, total),6}  incl {Pct(Get(fnIncl, kv.Key), total),6}  {kv.Key}");
+            sb.AppendLine($"  {Pct(kv.Value, total),6}  incl {Pct(Get(fnIncl, kv.Key), stacked),6}  {kv.Key}");
         sb.AppendLine("-- engine functions by inclusive time (on the stack)");
         foreach (var kv in fnIncl.OrderByDescending(kv => kv.Value).Take(Top))
-            sb.AppendLine($"  {Pct(kv.Value, total),6}  excl {Pct(Get(fnExcl, kv.Key), total),6}  {kv.Key}");
+            sb.AppendLine($"  {Pct(kv.Value, stacked),6}  excl {Pct(Get(fnExcl, kv.Key), total),6}  {kv.Key}");
         sb.AppendLine("-- busiest threads (samples %, engine-exclusive samples)");
         foreach (var kv in threads.OrderByDescending(kv => kv.Value).Take(8))
             sb.AppendLine($"  {Pct(kv.Value, total),6}  tid {kv.Key}  engine {Get(threadEngine, kv.Key)}");
         foreach (int tid in busiest)
         {
-            long tt = Get(threads, tid);
+            long tt = Get(threads, tid), ts = Get(tStacked, tid);
             var me = tModExcl.GetValueOrDefault(tid) ?? new();
             var fe = tFnExcl.GetValueOrDefault(tid) ?? new();
             var fi = tFnIncl.GetValueOrDefault(tid) ?? new();
-            sb.AppendLine($"-- thread {tid}: {tt} samples ({Pct(tt, total)}% of the process); percentages below are of this thread");
+            sb.AppendLine($"-- thread {tid}: {tt} samples ({Pct(tt, total)}% of the process); {ts} with stacks; exclusive % below are of the thread's samples, inclusive % of those with stacks");
             sb.AppendLine("   modules (exclusive): " + string.Join(", ",
                 me.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{kv.Key} {Pct(kv.Value, tt)}")));
             sb.AppendLine("   engine functions by exclusive time:");
             foreach (var kv in fe.OrderByDescending(kv => kv.Value).Take(15))
-                sb.AppendLine($"     {Pct(kv.Value, tt),6}  incl {Pct(Get(fi, kv.Key), tt),6}  {kv.Key}");
+                sb.AppendLine($"     {Pct(kv.Value, tt),6}  incl {Pct(Get(fi, kv.Key), ts),6}  {kv.Key}");
             sb.AppendLine("   engine functions by inclusive time:");
             foreach (var kv in fi.OrderByDescending(kv => kv.Value).Take(25))
-                sb.AppendLine($"     {Pct(kv.Value, tt),6}  excl {Pct(Get(fe, kv.Key), tt),6}  {kv.Key}");
+                sb.AppendLine($"     {Pct(kv.Value, ts),6}  excl {Pct(Get(fe, kv.Key), tt),6}  {kv.Key}");
         }
         sb.AppendLine();
         return sb.ToString();
