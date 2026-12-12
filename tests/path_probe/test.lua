@@ -24,7 +24,9 @@ local function astar_factory(entity)
    last_astar = pf
    return pf
 end
-_radiant = { sim = { create_astar_path_finder = astar_factory, create_direct_path_finder = factory(), create_item_finder = factory(),
+ENTS = {}
+stonehearth = { inventory = { get_inventory = function() return nil end } }
+_radiant = { csg = { Point3 = function(x, y, z) return { x = x, y = y, z = z } end }, sim = { create_astar_path_finder = astar_factory, create_direct_path_finder = factory(), create_item_finder = factory(),
    topology = { are_connected = function(a, b) return a.uri ~= 'stonehearth_ace:golem' end } } }
 
 local RADIANT_CLASS_MT = {}
@@ -39,13 +41,21 @@ radiant = {
    events = { listen = function(_, ev, fn) inits[#inits + 1] = fn end },
    set_realtime_interval = function(_, _, fn) intervals[#intervals + 1] = fn end,
    mods = { require = function(p) assert(p == 'stonehearth.components.pathfinder.astar_search'); return AStar end },
-   entities = { get_custom_name = function(e) return e.name end, get_world_grid_location = function(e) return e.loc end },
-   terrain = { is_standable = function(e, p) return p.x ~= 10 end },
+   entities = { get_custom_name = function(e) return e.name end, get_world_grid_location = function(e) return e.loc end,
+                get_entity = function(id) return ENTS[id] end, get_player_id = function() return 'player_1' end },
+   -- unstandable: x = 10 (the AHEAD start) and every block off the y = 0 floor
+   terrain = { is_standable = function(a, b) local p = b or a; return p.x ~= 10 and p.y == 0 end },
 }
 AStar = assert(loadfile(ASTAR_FILE))()
 
 local function P(x, y, z) return { x = x, y = y, z = z } end
-local function e(uri, id, name) return { uri = uri, name = name, loc = P(0, 0, 0), get_uri = function() return uri end, get_id = function() return id or 1 end } end
+local ROOT = { get_id = function() return 1 end }
+local function e(uri, id, name)
+   local o = { uri = uri, name = name, loc = P(0, 0, 0), get_uri = function() return uri end, get_id = function() return id or 1 end,
+               get_component = function() return { get_parent = function() return ROOT end } end }
+   ENTS[id or 1] = o
+   return o
+end
 local HERE, AHEAD = P(0, 0, 0), P(10, 0, 0)   -- AHEAD is unstandable
 local function find(text) for _, l in ipairs(log) do if l:find(text, 1, true) then return l end end end
 
@@ -59,7 +69,7 @@ for i = 1, 20 do _radiant.sim.create_direct_path_finder(hearthling) end
 _radiant.sim.create_item_finder(hearthling, 'ifc', 'd', 'k')
 
 -- three A* searches through the real AStarSearch
-local dst = e('stonehearth:resources:wood:oak_log', 42)
+local dst = e('stonehearth:resources:wood:oak_log', 42); dst.loc = P(20, 0, 20)
 local path = { get_destination = function() return dst end }
 local s1 = AStar(hearthling, HERE); clock = 10.000; s1:add_destination(dst, function() end); local pf1 = last_astar
 clock = 10.020; pf1.solved(path)                 -- solved after 20 ms
@@ -86,6 +96,7 @@ check(find('astar searches 5: solved 2 (avg 20 ms), exhausted 2 (avg 250 ms), st
 check(find('search start: exhausted 0 at the requester / 2 ahead of it, 0 standable / 2 not / 0 unknown; solved 2 / 0, 2 / 0 / 0'), 'search start stats')
 check(find('solved within 60s after the same requester failed on the same destination: 1 (1 from a start more than 2 blocks away)'), 'recovered after failure')
 check(find('most exhausted: stonehearth_ace:golem 2'), 'exhausted by requester')
+check(find('failing destination #42 stonehearth:resources:wood:oak_log x2: at (20,0,20), on the ground; own spot standable yes, standable neighbours 8/24; last asked by stonehearth_ace:golem from 22 blocks'), 'failing destination described')
 check(find('within 60s of the same requester failing on the same destination: 1 of 2'), 'repeat failures counted')
 check(find('most exhausted destinations: stonehearth:resources:wood:oak_log 2'), 'exhausted by destination')
 check(find('topology at start: exhausted 2 not connected / 0 connected / 0 unknown; solved 1 not connected / 1 connected / 0 unknown'), 'outcome x topology')

@@ -102,7 +102,8 @@ local function astar_reset()
              -- a predicted location), and whether that start is standable
              start = { solved = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 },
                        exhausted = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 } },
-             recovered = 0, recovered_moved = 0 }
+             recovered = 0, recovered_moved = 0,
+             fail_by_id = {}, last_requester = {} }   -- destination entity id -> count / { who, start }
 end
 astar_reset()
 
@@ -150,6 +151,58 @@ local function count_start(bucket, s)
       bucket[s.where] = bucket[s.where] + 1
       bucket[s.stand] = bucket[s.stand] + 1
    end
+end
+
+-- where a destination entity is and whether anyone can stand next to it
+local function describe(id, n, last)
+   local e = radiant.entities.get_entity(id)
+   if not e then
+      return string.format('#%d x%d: destroyed', id, n)
+   end
+   local loc = radiant.entities.get_world_grid_location(e)
+   local place
+   local ok, parent = pcall(function() return e:get_component('mob'):get_parent() end)
+   if not loc then
+      place = 'not in the world'
+   elseif ok and parent and parent:get_id() ~= 1 then
+      place = 'on/in ' .. uri_of(parent)
+   else
+      place = 'on the ground'
+   end
+   local ok_c, container = pcall(function()
+         local inv = stonehearth.inventory:get_inventory(radiant.entities.get_player_id(e))
+         return inv and inv:container_for(e)
+      end)
+   if ok_c and container then
+      place = place .. ', stored in ' .. uri_of(container)
+   end
+   local spot, around, total = '?', 0, 0
+   if loc then
+      local Point3 = _radiant.csg.Point3
+      local ok_s, own = pcall(function() return radiant.terrain.is_standable(loc) end)
+      spot = ok_s and (own and 'yes' or 'no') or '?'
+      for dy = -1, 1 do
+         for dx = -1, 1 do
+            for dz = -1, 1 do
+               if dx ~= 0 or dz ~= 0 then
+                  total = total + 1
+                  local ok_n, st = pcall(function() return radiant.terrain.is_standable(Point3(loc.x + dx, loc.y + dy, loc.z + dz)) end)
+                  if ok_n and st then
+                     around = around + 1
+                  end
+               end
+            end
+         end
+      end
+   end
+   local dist = '?'
+   if last and loc and last.start then
+      local s = last.start
+      dist = string.format('%.0f', math.sqrt((s.x - loc.x) ^ 2 + (s.y - loc.y) ^ 2 + (s.z - loc.z) ^ 2))
+   end
+   return string.format('#%d %s x%d: at %s, %s; own spot standable %s, standable neighbours %d/%d; last asked by %s from %s blocks',
+         id, uri_of(e), n, loc and string.format('(%d,%d,%d)', loc.x, loc.y, loc.z) or '-', place, spot, around, total,
+         last and last.who or '?', dist)
 end
 
 local function connected(a, b)
@@ -221,6 +274,10 @@ local function patch_astar()
          end
          local d = self._pp_dest_uri or '?'
          astar.exhausted_dest[d] = (astar.exhausted_dest[d] or 0) + 1
+         for dest_id in pairs(self._destinations or {}) do
+            astar.fail_by_id[dest_id] = (astar.fail_by_id[dest_id] or 0) + 1
+            astar.last_requester[dest_id] = { who = self._pp_uri, start = self._start_location }
+         end
          local uri = self._pp_uri or '?'
          astar.exhausted_by[uri] = (astar.exhausted_by[uri] or 0) + 1
       end
@@ -269,6 +326,15 @@ local function astar_report()
          REPEAT_MS / 1000, a.recovered, a.recovered_moved)
    write('  most exhausted destinations: %s', top_of(a.exhausted_dest))
    write('  most exhausted: %s', top_of(a.exhausted_by))
+   local ids = {}
+   for id, n in pairs(a.fail_by_id) do
+      ids[#ids + 1] = { id = id, n = n }
+   end
+   table.sort(ids, function(x, y) return x.n > y.n end)
+   for i = 1, math.min(6, #ids) do
+      local ok, line = pcall(describe, ids[i].id, ids[i].n, a.last_requester[ids[i].id])
+      write('  failing destination %s', ok and line or ('#' .. tostring(ids[i].id) .. ': ' .. tostring(line)))
+   end
    local now = now_ms()
    for key, f in pairs(last_fail) do
       if now - f.t >= REPEAT_MS then
