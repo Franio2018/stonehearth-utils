@@ -62,14 +62,19 @@ local function sample()
                local name = citizen_name(entity)
                local c = by_citizen[name]
                if not c then
-                  c = { n = 0, idle = 0 }
+                  c = { n = 0, idle = 0, idle_keys = {} }
                   by_citizen[name] = c
                end
                c.n = c.n + 1
+               local s = short(key)
                if is_idle(key) then
                   c.idle = c.idle + 1
+                  c.idle_keys[s] = (c.idle_keys[s] or 0) + 1
                end
-               local s = short(key)
+               local okj, job = pcall(function() return entity:get_component('stonehearth:job'):get_job_uri() end)
+               if okj and job then
+                  c.job = job:match('([^:]+)$') or job
+               end
                by_status[s] = (by_status[s] or 0) + 1
                samples = samples + 1
             end
@@ -99,7 +104,13 @@ local function report()
    local citizen_list = {}
    for name, c in pairs(by_citizen) do
       citizens = citizens + 1
-      citizen_list[#citizen_list + 1] = { name = name, p = pct(c.idle, c.n) }
+      local top_key, top_n = nil, 0
+      for k, n in pairs(c.idle_keys) do
+         if n > top_n then
+            top_key, top_n = k, n
+         end
+      end
+      citizen_list[#citizen_list + 1] = { name = name, p = pct(c.idle, c.n), job = c.job, key = top_key }
    end
    table.sort(citizen_list, function(a, b) return a.p > b.p end)
 
@@ -114,7 +125,12 @@ local function report()
    write('  statuses: %s', table.concat(parts, ' | '))
    parts = {}
    for i = 1, math.min(8, #citizen_list) do
-      parts[#parts + 1] = string.format('%s %.0f%%', citizen_list[i].name, citizen_list[i].p)
+      local c = citizen_list[i]
+      if c.p > 0 then
+         parts[#parts + 1] = string.format('%s %.0f%% (%s; %s)', c.name, c.p, c.job or '?', c.key == '' and '(none)' or (c.key or '-'))
+      else
+         parts[#parts + 1] = string.format('%s %.0f%%', c.name, c.p)
+      end
    end
    write('  most idle: %s', table.concat(parts, ' | '))
    samples, by_status, by_citizen = 0, {}, {}
