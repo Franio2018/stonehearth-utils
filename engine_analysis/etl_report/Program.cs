@@ -3,6 +3,11 @@
 //
 //   dotnet run -c Release -- --cpu cpu.etl --heap heap_snapshots.etl
 //                            --functions functions.tsv --out <dir> [--pid N] [--module stonehearthd.dll]
+//                            [--from HH:mm:ss[.fff]] [--to HH:mm:ss[.fff]]
+//
+// --from / --to keep only CPU samples taken between those local wall-clock
+// times (e.g. a silent gap in stonehearth.log); the CPU summary then also lists
+// every process's share of that window (is the antivirus or the indexer busy?).
 //
 // CPU (cpu.etl): samples of the game process by module and by engine function,
 // exclusive (where the sample landed) and inclusive (anywhere on the stack).
@@ -24,6 +29,7 @@ using Microsoft.Windows.EventTracing.Symbols;
 static class EtlReport
 {
     static string Module = "stonehearthd.dll";
+    static TimeSpan? From, To;   // local time of day
     static FunctionTable Functions = null!;
     const int Top = 40;
 
@@ -51,6 +57,8 @@ static class EtlReport
                 case "--pid": pid = int.Parse(Next(), CultureInfo.InvariantCulture); break;
                 case "--module": Module = Next(); break;
                 case "--lookup": lookups.Add(long.Parse(Next().Replace("0x", ""), NumberStyles.HexNumber)); break;
+                case "--from": From = TimeSpan.Parse(Next(), CultureInfo.InvariantCulture); break;
+                case "--to": To = TimeSpan.Parse(Next(), CultureInfo.InvariantCulture); break;
                 default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
             }
         }
@@ -63,7 +71,7 @@ static class EtlReport
         }
         if (functions == null || outDir == null || (cpu == null && heap == null))
         {
-            Console.Error.WriteLine("usage: etl_report --functions functions.tsv --out <dir> [--cpu cpu.etl] [--heap heap.etl] [--pid N] [--module stonehearthd.dll]");
+            Console.Error.WriteLine("usage: etl_report --functions functions.tsv --out <dir> [--cpu cpu.etl] [--heap heap.etl] [--pid N] [--module stonehearthd.dll] [--from HH:mm:ss] [--to HH:mm:ss]");
             return 2;
         }
         Directory.CreateDirectory(outDir);
@@ -81,6 +89,13 @@ static class EtlReport
     }
 
     static void Log(string msg) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {msg}");
+
+    static bool InWindow(ICpuSample s)
+    {
+        if (From == null && To == null) return true;
+        var t = s.Timestamp.DateTimeOffset.ToLocalTime().TimeOfDay;
+        return (From == null || t >= From) && (To == null || t <= To);
+    }
 
     static ITraceProcessor Open(string path) => TraceProcessor.Create(path, new TraceProcessorSettings
     {
@@ -105,8 +120,12 @@ static class EtlReport
         using var trace = Open(path);
         var data = trace.UseCpuSamplingData();
         trace.Process();
-        var samples = data.Result.Samples;
-        Log($"CPU: {samples.Count} samples in trace");
+        var all = data.Result.Samples;
+        Log($"CPU: {all.Count} samples in trace");
+        var samples = all.Where(InWindow).ToList();
+        var procs = new Dictionary<string, long>();
+        foreach (var s in samples) Add(procs, s.Process?.ImageName ?? "[unknown]");
+        if (From != null || To != null) Log($"CPU: {samples.Count} samples between {From} and {To}");
 
         int pid = pidArg ?? samples
             .Where(s => s.Process != null && s.Image != null && string.Equals(s.Image.FileName, Module, StringComparison.OrdinalIgnoreCase))
@@ -182,7 +201,13 @@ static class EtlReport
                 $"{kv.Key}\t{kv.Value}\t{Pct(kv.Value, total)}\t{Get(threadEngine, kv.Key)}"));
 
         var sb = new StringBuilder();
+        if (From != null || To != null)
+            sb.AppendLine($"== window {From?.ToString() ?? "start"} .. {To?.ToString() ?? "end"} (local time)");
         sb.AppendLine($"== CPU: pid {pid}, {total} samples (~1 ms each)");
+        long allProcs = procs.Values.Sum();
+        sb.AppendLine("-- processes in the window (samples, % of all samples)");
+        foreach (var kv in procs.OrderByDescending(kv => kv.Value).Take(12))
+            sb.AppendLine($"  {kv.Key,-28} {kv.Value,9}  {Pct(kv.Value, allProcs),6}%");
         sb.AppendLine($"  stack order check: sampled address is the first frame in {ipFirst} samples, the last frame in {ipLast}");
         sb.AppendLine("-- modules (exclusive % / inclusive %)");
         foreach (var k in modExcl.OrderByDescending(kv => kv.Value).Take(12).Select(kv => kv.Key))
