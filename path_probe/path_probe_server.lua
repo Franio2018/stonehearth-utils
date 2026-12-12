@@ -107,7 +107,9 @@ local function astar_reset()
              fail_who = {}, solved_by_id = {},       -- destination id -> requester -> count / successes by anyone
              -- straight-line distance from the search start to the destination, by outcome
              dist = { solved = { 0, 0, 0, 0, 0, 0 }, exhausted = { 0, 0, 0, 0, 0, 0 } },
-             path_len_max = 0, path_len_sum = 0, path_len_n = 0 }
+             path_len_max = 0, path_len_sum = 0, path_len_n = 0,
+             -- per requester: { solved, exhausted, cells = { 16-block cell of exhausted starts }, n_cells, last = start }
+             req = {} }
 end
 astar_reset()
 
@@ -167,6 +169,15 @@ local function dist_bucket(start, dest)
       end
    end
    return 5
+end
+
+local function req_of(who)
+   local r = astar.req[who]
+   if not r then
+      r = { solved = 0, exhausted = 0, cells = {}, n_cells = 0 }
+      astar.req[who] = r
+   end
+   return r
 end
 
 local function count_start(bucket, s)
@@ -278,6 +289,8 @@ local function patch_astar()
          local c = astar.conn.solved
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          count_start(astar.start.solved, { where = self._pp_where, stand = self._pp_stand })
+         local rq = req_of(self._pp_uri or '?')
+         rq.solved = rq.solved + 1
          local b = astar.dist.solved
          b[self._pp_dist or 6] = b[self._pp_dist or 6] + 1
          local okl, len = pcall(function() return solved_path:get_path_length() end)
@@ -309,6 +322,17 @@ local function patch_astar()
          local c = astar.conn.exhausted
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          count_start(astar.start.exhausted, { where = self._pp_where, stand = self._pp_stand })
+         local rq = req_of(self._pp_uri or '?')
+         rq.exhausted = rq.exhausted + 1
+         local st = self._start_location
+         if st and st.x then
+            local cell = string.format('%d,%d,%d', math.floor(st.x / 16), math.floor(st.y / 16), math.floor(st.z / 16))
+            if not rq.cells[cell] then
+               rq.cells[cell] = true
+               rq.n_cells = rq.n_cells + 1
+            end
+            rq.last = string.format('(%d,%d,%d)', st.x, st.y, st.z)
+         end
          local eb = astar.dist.exhausted
          eb[self._pp_dist or 6] = eb[self._pp_dist or 6] + 1
          local now = now_ms()
@@ -385,6 +409,18 @@ local function astar_report()
          a.path_len_n > 0 and a.path_len_sum / a.path_len_n or 0, a.path_len_max)
    write('  most exhausted destinations: %s', top_of(a.exhausted_dest))
    write('  most exhausted: %s', top_of(a.exhausted_by))
+   local rl = {}
+   for who, r in pairs(a.req) do
+      if r.exhausted > 0 then
+         rl[#rl + 1] = { who = who, r = r }
+      end
+   end
+   table.sort(rl, function(x, y) return x.r.exhausted > y.r.exhausted end)
+   for i = 1, math.min(8, #rl) do
+      local r = rl[i].r
+      write('  requester %s: exhausted %d, solved %d (%.0f%% failed); failed from %d different 16-block areas, last from %s',
+            rl[i].who, r.exhausted, r.solved, 100 * r.exhausted / (r.exhausted + r.solved), r.n_cells, r.last or '?')
+   end
    local ids = {}
    for id, n in pairs(a.fail_by_id) do
       ids[#ids + 1] = { id = id, n = n }

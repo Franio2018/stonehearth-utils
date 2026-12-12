@@ -96,6 +96,7 @@ check(find('astar searches 5: solved 2 (avg 20 ms), exhausted 2 (avg 250 ms), st
 check(find('search start: exhausted 0 at the requester / 2 ahead of it, 0 standable / 2 not / 0 unknown; solved 2 / 0, 2 / 0 / 0'), 'search start stats')
 check(find('solved within 60s after the same requester failed on the same destination: 1 (1 from a start more than 2 blocks away)'), 'recovered after failure')
 check(find('most exhausted: stonehearth_ace:golem 2'), 'exhausted by requester')
+check(find('requester stonehearth_ace:golem: exhausted 2, solved 1 (67% failed); failed from 1 different 16-block areas, last from (10,0,0)'), 'per-requester outcome')
 check(find('solved 2 / 0 / 0 / 0 / 0 / 0; exhausted 2 / 0 / 0 / 0 / 0 / 0; solved path length avg 30, max 30'), 'distance buckets and path length')
 check(find('failing destination #42 stonehearth:resources:wood:oak_log x2: at (20,0,20), on the ground; own spot standable yes, standable neighbours 8/24; last asked by stonehearth_ace:golem from 22 blocks; failed for 1 requesters: stonehearth_ace:golem 2; solved by anyone 2'), 'failing destination described')
 check(find('within 60s of the same requester failing on the same destination: 1 of 2'), 'repeat failures counted')
