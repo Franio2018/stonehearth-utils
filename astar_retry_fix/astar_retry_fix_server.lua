@@ -1,5 +1,12 @@
 -- A* Retry Fix: don't re-run an A* search that just failed.
 --
+-- WITHDRAWN, do not install. Task 25 (same save and settings as task 24): it
+-- skipped ~23.6k searches in 20 min, but exhausted searches didn't drop
+-- (28.7k vs 26.5k), solved ones fell (12.1k vs 16.7k), idle rose (6.5-11% vs
+-- 3-8%) and the sampler got worse. ~1000 failed requester/destination pairs
+-- per 5 min were solved later, so many failures are transient and holding
+-- them for 20 s delays real work. Kept for reference only.
+--
 -- In a 30-citizen ACE town at 2x (path_probe, task 24), 60-75% of all A*
 -- searches ended "exhausted" (no path), 220-310 ms each, and 93-97% of those
 -- repeated a failure of the same requester on the same destination within

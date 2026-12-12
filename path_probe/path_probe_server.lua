@@ -97,7 +97,12 @@ local function astar_reset()
              exhausted_by = {}, stopped_by = {},
              -- outcome x topology.are_connected(requester, first destination) at the start
              conn = { solved = { yes = 0, no = 0, err = 0 }, exhausted = { yes = 0, no = 0, err = 0 } },
-             repeats = 0, exhausted_dest = {} }
+             repeats = 0, exhausted_dest = {},
+             -- where the search started: at the requester ('here') or ahead of it (think-ahead from
+             -- a predicted location), and whether that start is standable
+             start = { solved = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 },
+                       exhausted = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 } },
+             recovered = 0, recovered_moved = 0 }
 end
 astar_reset()
 
@@ -125,6 +130,28 @@ local function id_of(entity)
    return ok and id or '?'
 end
 
+local function far(a, b)
+   if a == nil or b == nil then
+      return true
+   end
+   local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
+   return dx * dx + dy * dy + dz * dz > 4
+end
+
+local function start_info(entity, start)
+   local ok, where = pcall(function() return far(radiant.entities.get_world_grid_location(entity), start) and 'ahead' or 'here' end)
+   local ok2, standable = pcall(function() return radiant.terrain.is_standable(entity, start) end)
+   local stand = not ok2 and 'err' or (standable and 'standable' or 'unstandable')
+   return ok and where or 'ahead', stand
+end
+
+local function count_start(bucket, s)
+   if s.where then
+      bucket[s.where] = bucket[s.where] + 1
+      bucket[s.stand] = bucket[s.stand] + 1
+   end
+end
+
 local function connected(a, b)
    local ok, r = pcall(function() return _radiant.sim.topology.are_connected(a, b) end)
    if not ok then
@@ -150,6 +177,7 @@ local function patch_astar()
          self._pp_conn = connected(self._entity, dest)
          self._pp_key = tostring(id_of(self._entity)) .. ':' .. tostring(id_of(dest))
          self._pp_dest_uri = uri_of(dest)
+         self._pp_where, self._pp_stand = start_info(self._entity, self._start_location)
          astar.started = astar.started + 1
       end
       return original_start(self, dest, ...)
@@ -162,6 +190,14 @@ local function patch_astar()
          astar.solve_ms = astar.solve_ms + (now_ms() - self._pp_t0)
          local c = astar.conn.solved
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
+         count_start(astar.start.solved, { where = self._pp_where, stand = self._pp_stand })
+         local f = self._pp_key and last_fail[self._pp_key]
+         if f and now_ms() - f.t < REPEAT_MS then
+            astar.recovered = astar.recovered + 1
+            if far(f.start, self._start_location) then
+               astar.recovered_moved = astar.recovered_moved + 1
+            end
+         end
       end
       return original_solved(self, ...)
    end
@@ -173,14 +209,15 @@ local function patch_astar()
          astar.exhaust_ms = astar.exhaust_ms + (now_ms() - self._pp_t0)
          local c = astar.conn.exhausted
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
+         count_start(astar.start.exhausted, { where = self._pp_where, stand = self._pp_stand })
          local now = now_ms()
          local key = self._pp_key
          if key then
             local last = last_fail[key]
-            if last and now - last < REPEAT_MS then
+            if last and now - last.t < REPEAT_MS then
                astar.repeats = astar.repeats + 1
             end
-            last_fail[key] = now
+            last_fail[key] = { t = now, start = self._start_location }
          end
          local d = self._pp_dest_uri or '?'
          astar.exhausted_dest[d] = (astar.exhausted_dest[d] or 0) + 1
@@ -225,11 +262,16 @@ local function astar_report()
          a.conn.solved.no, a.conn.solved.yes, a.conn.solved.err)
    write('  exhausted again within %ds of the same requester failing on the same destination: %d of %d',
          REPEAT_MS / 1000, a.repeats, a.exhausted)
+   local se, ss = a.start.exhausted, a.start.solved
+   write('  search start: exhausted %d at the requester / %d ahead of it, %d standable / %d not / %d unknown; solved %d / %d, %d / %d / %d',
+         se.here, se.ahead, se.standable, se.unstandable, se.err, ss.here, ss.ahead, ss.standable, ss.unstandable, ss.err)
+   write('  solved within %ds after the same requester failed on the same destination: %d (%d from a start more than 2 blocks away)',
+         REPEAT_MS / 1000, a.recovered, a.recovered_moved)
    write('  most exhausted destinations: %s', top_of(a.exhausted_dest))
    write('  most exhausted: %s', top_of(a.exhausted_by))
    local now = now_ms()
-   for key, t in pairs(last_fail) do
-      if now - t >= REPEAT_MS then
+   for key, f in pairs(last_fail) do
+      if now - f.t >= REPEAT_MS then
          last_fail[key] = nil
       end
    end
