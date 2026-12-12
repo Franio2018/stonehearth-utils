@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Spatial Cache Probe",
+      "namespace": "spatial_cache_probe",
+      "version": 3
+   },
+   "server_init_script": "file(spatial_cache_probe_server)"
+}

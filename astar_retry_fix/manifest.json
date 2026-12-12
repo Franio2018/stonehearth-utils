@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "A* Retry Fix",
+      "namespace": "astar_retry_fix",
+      "version": 3
+   },
+   "server_init_script": "file(astar_retry_fix_server)"
+}
