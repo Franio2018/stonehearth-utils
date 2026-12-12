@@ -104,7 +104,10 @@ local function astar_reset()
                        exhausted = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 } },
              recovered = 0, recovered_moved = 0,
              fail_by_id = {}, last_requester = {},   -- destination entity id -> count / { who, start }
-             fail_who = {}, solved_by_id = {} }      -- destination id -> requester -> count / successes by anyone
+             fail_who = {}, solved_by_id = {},       -- destination id -> requester -> count / successes by anyone
+             -- straight-line distance from the search start to the destination, by outcome
+             dist = { solved = { 0, 0, 0, 0, 0, 0 }, exhausted = { 0, 0, 0, 0, 0, 0 } },
+             path_len_max = 0, path_len_sum = 0, path_len_n = 0 }
 end
 astar_reset()
 
@@ -145,6 +148,25 @@ local function start_info(entity, start)
    local ok2, standable = pcall(function() return radiant.terrain.is_standable(entity, start) end)
    local stand = not ok2 and 'err' or (standable and 'standable' or 'unstandable')
    return ok and where or 'ahead', stand
+end
+
+-- distance buckets: <50, 50-150, 150-300, 300-450, 450+, unknown
+local DIST_EDGES = { 50, 150, 300, 450 }
+local function dist_bucket(start, dest)
+   local ok, d = pcall(function()
+         local loc = radiant.entities.get_world_grid_location(dest)
+         local dx, dy, dz = loc.x - start.x, loc.y - start.y, loc.z - start.z
+         return math.sqrt(dx * dx + dy * dy + dz * dz)
+      end)
+   if not ok or not d then
+      return 6
+   end
+   for i, edge in ipairs(DIST_EDGES) do
+      if d < edge then
+         return i
+      end
+   end
+   return 5
 end
 
 local function count_start(bucket, s)
@@ -241,6 +263,7 @@ local function patch_astar()
          self._pp_key = tostring(id_of(self._entity)) .. ':' .. tostring(id_of(dest))
          self._pp_dest_uri = uri_of(dest)
          self._pp_where, self._pp_stand = start_info(self._entity, self._start_location)
+         self._pp_dist = dist_bucket(self._start_location, dest)
          astar.started = astar.started + 1
       end
       return original_start(self, dest, ...)
@@ -255,6 +278,14 @@ local function patch_astar()
          local c = astar.conn.solved
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          count_start(astar.start.solved, { where = self._pp_where, stand = self._pp_stand })
+         local b = astar.dist.solved
+         b[self._pp_dist or 6] = b[self._pp_dist or 6] + 1
+         local okl, len = pcall(function() return solved_path:get_path_length() end)
+         if okl and type(len) == 'number' then
+            astar.path_len_max = math.max(astar.path_len_max, len)
+            astar.path_len_sum = astar.path_len_sum + len
+            astar.path_len_n = astar.path_len_n + 1
+         end
          local okd, did = pcall(function() return solved_path:get_destination():get_id() end)
          if okd and did then
             astar.solved_by_id[did] = (astar.solved_by_id[did] or 0) + 1
@@ -278,6 +309,8 @@ local function patch_astar()
          local c = astar.conn.exhausted
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          count_start(astar.start.exhausted, { where = self._pp_where, stand = self._pp_stand })
+         local eb = astar.dist.exhausted
+         eb[self._pp_dist or 6] = eb[self._pp_dist or 6] + 1
          local now = now_ms()
          local key = self._pp_key
          if key then
@@ -346,6 +379,10 @@ local function astar_report()
          se.here, se.ahead, se.standable, se.unstandable, se.err, ss.here, ss.ahead, ss.standable, ss.unstandable, ss.err)
    write('  solved within %ds after the same requester failed on the same destination: %d (%d from a start more than 2 blocks away)',
          REPEAT_MS / 1000, a.recovered, a.recovered_moved)
+   local ds, dx = a.dist.solved, a.dist.exhausted
+   write('  distance start->destination (<50 / 50-150 / 150-300 / 300-450 / 450+ / unknown): solved %d / %d / %d / %d / %d / %d; exhausted %d / %d / %d / %d / %d / %d; solved path length avg %.0f, max %.0f',
+         ds[1], ds[2], ds[3], ds[4], ds[5], ds[6], dx[1], dx[2], dx[3], dx[4], dx[5], dx[6],
+         a.path_len_n > 0 and a.path_len_sum / a.path_len_n or 0, a.path_len_max)
    write('  most exhausted destinations: %s', top_of(a.exhausted_dest))
    write('  most exhausted: %s', top_of(a.exhausted_by))
    local ids = {}

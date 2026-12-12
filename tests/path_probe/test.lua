@@ -70,7 +70,7 @@ _radiant.sim.create_item_finder(hearthling, 'ifc', 'd', 'k')
 
 -- three A* searches through the real AStarSearch
 local dst = e('stonehearth:resources:wood:oak_log', 42); dst.loc = P(20, 0, 20)
-local path = { get_destination = function() return dst end }
+local path = { get_destination = function() return dst end, get_path_length = function() return 30 end }
 local s1 = AStar(hearthling, HERE); clock = 10.000; s1:add_destination(dst, function() end); local pf1 = last_astar
 clock = 10.020; pf1.solved(path)                 -- solved after 20 ms
 local s2 = AStar(golem, AHEAD); clock = 11.000; s2:add_destination(dst, function() end, function() end); local pf2 = last_astar
@@ -96,6 +96,7 @@ check(find('astar searches 5: solved 2 (avg 20 ms), exhausted 2 (avg 250 ms), st
 check(find('search start: exhausted 0 at the requester / 2 ahead of it, 0 standable / 2 not / 0 unknown; solved 2 / 0, 2 / 0 / 0'), 'search start stats')
 check(find('solved within 60s after the same requester failed on the same destination: 1 (1 from a start more than 2 blocks away)'), 'recovered after failure')
 check(find('most exhausted: stonehearth_ace:golem 2'), 'exhausted by requester')
+check(find('solved 2 / 0 / 0 / 0 / 0 / 0; exhausted 2 / 0 / 0 / 0 / 0 / 0; solved path length avg 30, max 30'), 'distance buckets and path length')
 check(find('failing destination #42 stonehearth:resources:wood:oak_log x2: at (20,0,20), on the ground; own spot standable yes, standable neighbours 8/24; last asked by stonehearth_ace:golem from 22 blocks; failed for 1 requesters: stonehearth_ace:golem 2; solved by anyone 2'), 'failing destination described')
 check(find('within 60s of the same requester failing on the same destination: 1 of 2'), 'repeat failures counted')
 check(find('most exhausted destinations: stonehearth:resources:wood:oak_log 2'), 'exhausted by destination')
