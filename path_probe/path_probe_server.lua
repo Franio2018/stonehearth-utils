@@ -94,12 +94,32 @@ local status = wrap()
 local astar = {}
 local function astar_reset()
    astar = { started = 0, solved = 0, exhausted = 0, stopped = 0, solve_ms = 0, exhaust_ms = 0,
-             exhausted_by = {}, stopped_by = {} }
+             exhausted_by = {}, stopped_by = {},
+             -- outcome x topology.are_connected(requester, first destination) at the start
+             conn = { solved = { yes = 0, no = 0, err = 0 }, exhausted = { yes = 0, no = 0, err = 0 } } }
 end
 astar_reset()
 
 local function now_ms()
    return _host:get_realtime() * 1000
+end
+
+-- a citizen's name with its body model, else the uri
+local function who(entity)
+   local uri = uri_of(entity)
+   local ok, name = pcall(function() return radiant.entities.get_custom_name(entity) end)
+   if ok and name and name ~= '' then
+      return string.format('%s (%s)', name, uri:match('([^:]+)$') or uri)
+   end
+   return uri
+end
+
+local function connected(a, b)
+   local ok, r = pcall(function() return _radiant.sim.topology.are_connected(a, b) end)
+   if not ok then
+      return 'err'
+   end
+   return r and 'yes' or 'no'
 end
 
 local function patch_astar()
@@ -111,14 +131,15 @@ local function patch_astar()
    local original_start, original_solved = AStar._start_pathfinder, AStar._on_solved
    local original_exhausted, original_stop = AStar._on_exhausted, AStar._stop_pathfinder
 
-   function AStar:_start_pathfinder(...)
+   function AStar:_start_pathfinder(dest, ...)
       if not self._pathfinder then   -- a new engine search, not another destination
          self._pp_t0 = now_ms()
          self._pp_done = false
-         self._pp_uri = uri_of(self._entity)
+         self._pp_uri = who(self._entity)
+         self._pp_conn = connected(self._entity, dest)
          astar.started = astar.started + 1
       end
-      return original_start(self, ...)
+      return original_start(self, dest, ...)
    end
 
    function AStar:_on_solved(...)
@@ -126,6 +147,8 @@ local function patch_astar()
          self._pp_done = true
          astar.solved = astar.solved + 1
          astar.solve_ms = astar.solve_ms + (now_ms() - self._pp_t0)
+         local c = astar.conn.solved
+         c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
       end
       return original_solved(self, ...)
    end
@@ -135,6 +158,8 @@ local function patch_astar()
          self._pp_done = true
          astar.exhausted = astar.exhausted + 1
          astar.exhaust_ms = astar.exhaust_ms + (now_ms() - self._pp_t0)
+         local c = astar.conn.exhausted
+         c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          local uri = self._pp_uri or '?'
          astar.exhausted_by[uri] = (astar.exhausted_by[uri] or 0) + 1
       end
@@ -171,6 +196,9 @@ local function astar_report()
    write('last %dm astar searches %d: solved %d (avg %.0f ms), exhausted %d (avg %.0f ms), stopped before a result %d',
          REPORT_MINUTES, a.started, a.solved, a.solved > 0 and a.solve_ms / a.solved or 0,
          a.exhausted, a.exhausted > 0 and a.exhaust_ms / a.exhausted or 0, a.stopped)
+   write('  topology at start: exhausted %d not connected / %d connected / %d unknown; solved %d not connected / %d connected / %d unknown',
+         a.conn.exhausted.no, a.conn.exhausted.yes, a.conn.exhausted.err,
+         a.conn.solved.no, a.conn.solved.yes, a.conn.solved.err)
    write('  most exhausted: %s', top_of(a.exhausted_by))
    write('  most stopped: %s', top_of(a.stopped_by))
    astar_reset()

@@ -24,7 +24,8 @@ local function astar_factory(entity)
    last_astar = pf
    return pf
 end
-_radiant = { sim = { create_astar_path_finder = astar_factory, create_direct_path_finder = factory(), create_item_finder = factory() } }
+_radiant = { sim = { create_astar_path_finder = astar_factory, create_direct_path_finder = factory(), create_item_finder = factory(),
+   topology = { are_connected = function(a, b) return a.uri ~= 'stonehearth_ace:golem' end } } }
 
 local RADIANT_CLASS_MT = {}
 function RADIANT_CLASS_MT:__call(...) local o = setmetatable({}, self); if o.__init then o:__init(...) end; return o end
@@ -38,17 +39,18 @@ radiant = {
    events = { listen = function(_, ev, fn) inits[#inits + 1] = fn end },
    set_realtime_interval = function(_, _, fn) intervals[#intervals + 1] = fn end,
    mods = { require = function(p) assert(p == 'stonehearth.components.pathfinder.astar_search'); return AStar end },
+   entities = { get_custom_name = function(e) return e.name end },
 }
 AStar = assert(loadfile(ASTAR_FILE))()
 
-local function e(uri, id) return { get_uri = function() return uri end, get_id = function() return id or 1 end } end
+local function e(uri, id, name) return { uri = uri, name = name, get_uri = function() return uri end, get_id = function() return id or 1 end } end
 local function find(text) for _, l in ipairs(log) do if l:find(text, 1, true) then return l end end end
 
 assert(loadfile(MOD_FILE))()
 for _, f in ipairs(inits) do f() end
 
 -- factory counting
-local sheep, hearthling, golem = e('stonehearth:animals:sheep'), e('stonehearth:male_1'), e('stonehearth_ace:golem')
+local sheep, hearthling, golem = e('stonehearth:animals:sheep'), e('stonehearth:male_1', 1, 'Lane Killian'), e('stonehearth_ace:golem')
 for i = 1, 70 do _radiant.sim.create_direct_path_finder(sheep) end
 for i = 1, 20 do _radiant.sim.create_direct_path_finder(hearthling) end
 _radiant.sim.create_item_finder(hearthling, 'ifc', 'd', 'k')
@@ -75,6 +77,7 @@ check(find('astar outcomes: patched'), 'A* patch applied')
 check(find('direct 90: stonehearth:animals:sheep 70, stonehearth:male_1 20'), 'direct searches by entity')
 check(find('astar searches 3: solved 1 (avg 20 ms), exhausted 1 (avg 300 ms), stopped before a result 1'), 'A* outcomes and times')
 check(find('most exhausted: stonehearth_ace:golem 1'), 'exhausted by requester')
+check(find('topology at start: exhausted 1 not connected / 0 connected / 0 unknown; solved 0 not connected / 1 connected / 0 unknown'), 'outcome x topology')
 check(find('direct 7: stonehearth:animals:sheep 7'), 'second period counts again')
 check(find('astar searches 0: solved 0'), 'A* outcome counters reset')
 print(failed == 0 and 'PASS' or ('FAILED ' .. failed))
