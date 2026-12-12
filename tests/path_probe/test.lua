@@ -64,6 +64,8 @@ local s2 = AStar(golem, 'loc'); clock = 11.000; s2:add_destination(dst, function
 clock = 11.300; pf2.exhausted()                  -- exhausted after 300 ms
 local cb = function() end
 local s3 = AStar(golem, 'loc'); s3:add_destination(dst, cb); s3:remove_destination(42, cb)   -- stopped before a result
+local s4 = AStar(golem, 'loc'); clock = 30.000; s4:add_destination(dst, function() end, function() end)
+clock = 30.200; last_astar.exhausted()            -- the golem fails on the same log again, 19 s later: a repeat
 
 intervals[1]()
 -- second period starts from zero
@@ -75,9 +77,11 @@ local failed = 0
 local function check(cond, msg) print((cond and 'ok:   ' or 'FAIL: ') .. msg); if not cond then failed = failed + 1 end end
 check(find('astar outcomes: patched'), 'A* patch applied')
 check(find('direct 90: stonehearth:animals:sheep 70, stonehearth:male_1 20'), 'direct searches by entity')
-check(find('astar searches 3: solved 1 (avg 20 ms), exhausted 1 (avg 300 ms), stopped before a result 1'), 'A* outcomes and times')
-check(find('most exhausted: stonehearth_ace:golem 1'), 'exhausted by requester')
-check(find('topology at start: exhausted 1 not connected / 0 connected / 0 unknown; solved 0 not connected / 1 connected / 0 unknown'), 'outcome x topology')
+check(find('astar searches 4: solved 1 (avg 20 ms), exhausted 2 (avg 250 ms), stopped before a result 1'), 'A* outcomes and times')
+check(find('most exhausted: stonehearth_ace:golem 2'), 'exhausted by requester')
+check(find('within 60s of the same requester failing on the same destination: 1 of 2'), 'repeat failures counted')
+check(find('most exhausted destinations: stonehearth:resources:wood:oak_log 2'), 'exhausted by destination')
+check(find('topology at start: exhausted 2 not connected / 0 connected / 0 unknown; solved 0 not connected / 1 connected / 0 unknown'), 'outcome x topology')
 check(find('direct 7: stonehearth:animals:sheep 7'), 'second period counts again')
 check(find('astar searches 0: solved 0'), 'A* outcome counters reset')
 print(failed == 0 and 'PASS' or ('FAILED ' .. failed))

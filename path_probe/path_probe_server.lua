@@ -96,7 +96,8 @@ local function astar_reset()
    astar = { started = 0, solved = 0, exhausted = 0, stopped = 0, solve_ms = 0, exhaust_ms = 0,
              exhausted_by = {}, stopped_by = {},
              -- outcome x topology.are_connected(requester, first destination) at the start
-             conn = { solved = { yes = 0, no = 0, err = 0 }, exhausted = { yes = 0, no = 0, err = 0 } } }
+             conn = { solved = { yes = 0, no = 0, err = 0 }, exhausted = { yes = 0, no = 0, err = 0 } },
+             repeats = 0, exhausted_dest = {} }
 end
 astar_reset()
 
@@ -112,6 +113,16 @@ local function who(entity)
       return string.format('%s (%s)', name, uri:match('([^:]+)$') or uri)
    end
    return uri
+end
+
+-- when each (requester, destination) pair last ended exhausted, to count
+-- searches that repeat a failure seen in the last REPEAT_MS
+local REPEAT_MS = 60 * 1000
+local last_fail = {}
+
+local function id_of(entity)
+   local ok, id = pcall(function() return entity:get_id() end)
+   return ok and id or '?'
 end
 
 local function connected(a, b)
@@ -137,6 +148,8 @@ local function patch_astar()
          self._pp_done = false
          self._pp_uri = who(self._entity)
          self._pp_conn = connected(self._entity, dest)
+         self._pp_key = tostring(id_of(self._entity)) .. ':' .. tostring(id_of(dest))
+         self._pp_dest_uri = uri_of(dest)
          astar.started = astar.started + 1
       end
       return original_start(self, dest, ...)
@@ -160,6 +173,17 @@ local function patch_astar()
          astar.exhaust_ms = astar.exhaust_ms + (now_ms() - self._pp_t0)
          local c = astar.conn.exhausted
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
+         local now = now_ms()
+         local key = self._pp_key
+         if key then
+            local last = last_fail[key]
+            if last and now - last < REPEAT_MS then
+               astar.repeats = astar.repeats + 1
+            end
+            last_fail[key] = now
+         end
+         local d = self._pp_dest_uri or '?'
+         astar.exhausted_dest[d] = (astar.exhausted_dest[d] or 0) + 1
          local uri = self._pp_uri or '?'
          astar.exhausted_by[uri] = (astar.exhausted_by[uri] or 0) + 1
       end
@@ -199,7 +223,16 @@ local function astar_report()
    write('  topology at start: exhausted %d not connected / %d connected / %d unknown; solved %d not connected / %d connected / %d unknown',
          a.conn.exhausted.no, a.conn.exhausted.yes, a.conn.exhausted.err,
          a.conn.solved.no, a.conn.solved.yes, a.conn.solved.err)
+   write('  exhausted again within %ds of the same requester failing on the same destination: %d of %d',
+         REPEAT_MS / 1000, a.repeats, a.exhausted)
+   write('  most exhausted destinations: %s', top_of(a.exhausted_dest))
    write('  most exhausted: %s', top_of(a.exhausted_by))
+   local now = now_ms()
+   for key, t in pairs(last_fail) do
+      if now - t >= REPEAT_MS then
+         last_fail[key] = nil
+      end
+   end
    write('  most stopped: %s', top_of(a.stopped_by))
    astar_reset()
 end
