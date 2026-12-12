@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Restock Watchdog Fix",
+      "namespace": "restock_watchdog_fix",
+      "version": 3
+   },
+   "server_init_script": "file(restock_watchdog_fix_server)"
+}

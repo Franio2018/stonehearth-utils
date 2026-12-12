@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Unreachable Fix",
+      "namespace": "unreachable_fix",
+      "version": 3
+   },
+   "server_init_script": "file(unreachable_fix_server)"
+}

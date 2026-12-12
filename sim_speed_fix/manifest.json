@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Sim Speed Fix",
+      "namespace": "sim_speed_fix",
+      "version": 3
+   },
+   "server_init_script": "file(sim_speed_fix_server)"
+}

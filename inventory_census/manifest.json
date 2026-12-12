@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Inventory Census",
+      "namespace": "inventory_census",
+      "version": 3
+   },
+   "server_init_script": "file(inventory_census_server)"
+}

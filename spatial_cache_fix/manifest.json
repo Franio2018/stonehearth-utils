@@ -1,0 +1,8 @@
+{
+   "info": {
+      "name": "Spatial Cache Fix",
+      "namespace": "spatial_cache_fix",
+      "version": 3
+   },
+   "server_init_script": "file(spatial_cache_fix_server)"
+}
