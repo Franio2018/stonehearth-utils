@@ -17,9 +17,18 @@
 -- simply not offered, so the citizen takes another item or other work. A*
 -- searches asked for directly are never blocked (that was tried in
 -- astar_retry_fix and didn't help).
+--
+-- v2 (task 29b): failures follow the destination, not where the requester
+-- stands (top failing requesters fail from 22-159 different areas), while a
+-- few requesters, e.g. ones inside the same room, do reach it, and each of
+-- their paths cleared the shared marking. So also hide a destination from
+-- one requester's item searches after PAIR_FAILS failures of that requester
+-- on it within WINDOW_MS (same backoff); only that requester reaching it
+-- clears that.
 
 local WINDOW_MS = 60 * 1000
 local MIN_FAILS = 3
+local PAIR_FAILS = 2
 local AREA = 16                      -- blocks; starts in different AREA cells count as different spots
 local MARK_MS, MAX_MARK_MS = 60 * 1000, 10 * 60 * 1000
 local REPORT_MINUTES = 5
@@ -27,10 +36,12 @@ local REPORT_MINUTES = 5
 unreachable_fix = {}
 
 local dests = {}   -- destination id -> { first, fails, sources = {}, n_sources, until_t, mark_ms, uri }
+local pairs_by_req = {}   -- requester id -> destination id -> { first, fails, until_t, mark_ms }
 local stats
 
 local function stats_reset()
-   stats = { marked = 0, remarked = 0, hidden = 0, cleared = 0, marked_uri = {} }
+   stats = { marked = 0, remarked = 0, hidden = 0, cleared = 0, marked_uri = {},
+             pair_marked = 0, pair_hidden = 0, pair_cleared = 0 }
 end
 stats_reset()
 
@@ -42,10 +53,65 @@ local function now_ms()
    return _host:get_realtime() * 1000
 end
 
-local function hidden(item)
-   local ok, id = pcall(function() return item:get_id() end)
-   local d = ok and dests[id]
-   return d ~= nil and d.until_t ~= nil and now_ms() < d.until_t
+local function id_of(entity)
+   local ok, id = pcall(function() return entity:get_id() end)
+   return ok and id or nil
+end
+
+-- 'all' when hidden from everyone, 'pair' when only from this requester, else nil
+local function hidden(item, requester)
+   local id = id_of(item)
+   if not id then
+      return nil
+   end
+   local t = now_ms()
+   local d = dests[id]
+   if d and d.until_t and t < d.until_t then
+      return 'all'
+   end
+   local rid = requester and id_of(requester)
+   local by_dest = rid and pairs_by_req[rid]
+   local pr = by_dest and by_dest[id]
+   if pr and pr.until_t and t < pr.until_t then
+      return 'pair'
+   end
+   return nil
+end
+
+local function note_pair_failure(dest_id, entity)
+   local rid = id_of(entity)
+   if not rid then
+      return
+   end
+   local t = now_ms()
+   local by_dest = pairs_by_req[rid]
+   if not by_dest then
+      by_dest = {}
+      pairs_by_req[rid] = by_dest
+   end
+   local pr = by_dest[dest_id]
+   if not pr then
+      pr = {}
+      by_dest[dest_id] = pr
+   end
+   if not pr.first or t - pr.first > WINDOW_MS then
+      pr.first, pr.fails = t, 0
+   end
+   pr.fails = pr.fails + 1
+   if pr.fails >= PAIR_FAILS and not (pr.until_t and t < pr.until_t) then
+      pr.mark_ms = pr.mark_ms and math.min(MAX_MARK_MS, pr.mark_ms * 2) or MARK_MS
+      pr.until_t = t + pr.mark_ms
+      pr.first = nil
+      stats.pair_marked = stats.pair_marked + 1
+   end
+end
+
+local function count_hidden(kind)
+   if kind == 'all' then
+      stats.hidden = stats.hidden + 1
+   else
+      stats.pair_hidden = stats.pair_hidden + 1
+   end
 end
 
 local function source_key(entity, start)
@@ -108,6 +174,7 @@ local function patch()
       local ok, err = pcall(function()
             for dest_id in pairs(self._destinations) do
                note_failure(dest_id, self._entity, self._start_location)
+               note_pair_failure(dest_id, self._entity)
             end
          end)
       if not ok then
@@ -119,6 +186,14 @@ local function patch()
    function AStar:_on_solved(path, ...)
       pcall(function()
             local id = path:get_destination():get_id()
+            local by_dest = pairs_by_req[self._entity:get_id()]
+            local pr = by_dest and by_dest[id]
+            if pr then
+               if pr.until_t and now_ms() < pr.until_t then
+                  stats.pair_cleared = stats.pair_cleared + 1
+               end
+               by_dest[id] = nil
+            end
             local d = dests[id]
             if d then
                if d.until_t and now_ms() < d.until_t then
@@ -131,8 +206,9 @@ local function patch()
    end
 
    function ItemSearch:_call_found_cb(found_cb, item, ...)
-      if item and hidden(item) then
-         stats.hidden = stats.hidden + 1
+      local kind = item and hidden(item, self._entity)
+      if kind then
+         count_hidden(kind)
          return false
       end
       return original_call_found_cb(self, found_cb, item, ...)
@@ -142,10 +218,12 @@ local function patch()
    function ItemSearch:add_reappraise_cb(cb)
       self._urf_wrapped = self._urf_wrapped or {}
       local wrapped = self._urf_wrapped[cb]
+      local requester = self._entity
       if not wrapped then
          wrapped = function(item, ...)
-            if item and hidden(item) then
-               stats.hidden = stats.hidden + 1
+            local kind = item and hidden(item, requester)
+            if kind then
+               count_hidden(kind)
                return
             end
             return cb(item, ...)
@@ -191,15 +269,30 @@ local function report()
    for i = 1, math.min(6, #list) do
       parts[#parts + 1] = string.format('%s %d', list[i].uri, list[i].n)
    end
+   local pairs_now = 0
+   for rid, by_dest in pairs(pairs_by_req) do
+      for did, pr in pairs(by_dest) do
+         if pr.until_t and t < pr.until_t then
+            pairs_now = pairs_now + 1
+         elseif not (pr.first and t - pr.first <= WINDOW_MS) and not (pr.until_t and t - pr.until_t <= MAX_MARK_MS) then
+            by_dest[did] = nil
+         end
+      end
+      if next(by_dest) == nil then
+         pairs_by_req[rid] = nil
+      end
+   end
    write('last %dm: marked %d destinations unreachable (%d again, longer), hid them from item finders %d times, %d cleared by a path; hidden now %d (longest %d s); marked: %s',
          REPORT_MINUTES, stats.marked, stats.remarked, stats.hidden, stats.cleared, now_hidden, longest / 1000, table.concat(parts, ', '))
+   write('  per requester: marked %d requester/destination pairs, hid %d times, %d cleared by that requester reaching it; pairs hidden now %d',
+         stats.pair_marked, stats.pair_hidden, stats.pair_cleared, pairs_now)
    stats_reset()
 end
 
 radiant.events.listen(unreachable_fix, 'radiant:init', function()
       local ok, status = pcall(patch)
-      write('started (%s): hide a destination after %d failed A* searches from 2+ requesters/areas within %d s, for %d s doubling up to %d s; report every %dm',
-            ok and status or ('patch failed: ' .. tostring(status)), MIN_FAILS, WINDOW_MS / 1000, MARK_MS / 1000, MAX_MARK_MS / 1000, REPORT_MINUTES)
+      write('started (%s): hide a destination after %d failed A* searches from 2+ requesters/areas within %d s, and from one requester after %d of its own, for %d s doubling up to %d s; report every %dm',
+            ok and status or ('patch failed: ' .. tostring(status)), MIN_FAILS, WINDOW_MS / 1000, PAIR_FAILS, MARK_MS / 1000, MAX_MARK_MS / 1000, REPORT_MINUTES)
       radiant.set_realtime_interval('unreachable_fix report', REPORT_MINUTES * 60 * 1000, function()
             local ok, err = pcall(report)
             if not ok then

@@ -80,63 +80,82 @@ local function search(who, start, dst, outcome)
    end
 end
 
--- an item search, as the item_finder component builds it; the engine finder hands found/reappraise to the test
-local finder = {}
-function finder:get_start_location() return P(0, 0, 0) end
-function finder:set_found_cb(cb) self.found = cb return self end
-function finder:set_exhausted_cb(cb) self.exhausted = cb return self end
-function finder:set_reappraise_cb(cb) self.reappraise = cb return self end
-function finder:start() end
-function finder:destroy() end
-local search_obj = ItemSearch(anya, finder, 'pickup', 'filter', true, 'player_1')
-local offered, reappraised = {}, {}
-local found_cb = function(item) offered[#offered + 1] = item:get_id(); return false end
-local reappraise_cb = function(item) reappraised[#reappraised + 1] = item:get_id() end
-search_obj:add_found_cb(found_cb)
-search_obj:add_reappraise_cb(reappraise_cb)
-local function offer(item) offered = {}; finder.found(item); return offered[1] == item:get_id() end
-local function reappraise(item) reappraised = {}; finder.reappraise(item); return reappraised[1] == item:get_id() end
+-- item searches, as the item_finder component builds them, one per requester;
+-- the engine finder hands found/reappraise to the test
+local function make_search(requester)
+   local finder = {}
+   function finder:get_start_location() return P(0, 0, 0) end
+   function finder:set_found_cb(cb) self.found = cb return self end
+   function finder:set_exhausted_cb(cb) self.exhausted = cb return self end
+   function finder:set_reappraise_cb(cb) self.reappraise = cb return self end
+   function finder:start() end
+   function finder:destroy() end
+   local s = { obj = ItemSearch(requester, finder, 'pickup', 'filter', true, 'player_1'), offered = {}, reappraised = {} }
+   s.found_cb = function(item) s.offered[#s.offered + 1] = item:get_id(); return false end
+   s.reappraise_cb = function(item) s.reappraised[#s.reappraised + 1] = item:get_id() end
+   s.obj:add_found_cb(s.found_cb)
+   s.obj:add_reappraise_cb(s.reappraise_cb)
+   s.offer = function(item) s.offered = {}; finder.found(item); return s.offered[1] == item:get_id() end
+   s.reappraise = function(item) s.reappraised = {}; finder.reappraise(item); return s.reappraised[1] == item:get_id() end
+   return s
+end
+local carl = entity(3, 'carl')
+local A, C = make_search(anya), make_search(carl)   -- anya fails a lot; carl only watches
 
 local failed = 0
 local function check(cond, msg) print((cond and 'ok:   ' or 'FAIL: ') .. msg); if not cond then failed = failed + 1 end end
 
 check(find('started (active)'), 'patched')
-check(offer(candle) and reappraise(candle), 'offered before any failure')
+check(A.offer(candle) and C.offer(candle) and C.reappraise(candle), 'offered before any failure')
 
--- two failures of anya from one spot: not enough
-search(anya, P(0, 0, 0), candle, 'exhausted'); search(anya, P(1, 0, 0), candle, 'exhausted')
-check(offer(candle), 'two failures from one requester and area: still offered')
--- a third, by monty from elsewhere: hidden
+-- one failure of anya: nothing hidden
+search(anya, P(0, 0, 0), candle, 'exhausted')
+check(A.offer(candle), 'one failure: still offered to the requester')
+-- a second one: hidden from anya only
+search(anya, P(1, 0, 0), candle, 'exhausted')
+check(not A.offer(candle), 'two failures of one requester: hidden from that requester')
+check(C.offer(candle), 'still offered to everyone else')
+-- a third, by monty from elsewhere: hidden from everyone
 clock = clock + 5
 search(monty, P(100, 0, 100), candle, 'exhausted')
-check(not offer(candle), 'three failures from two requesters: hidden from item finder')
-check(not reappraise(candle), 'hidden from reappraisal too')
-check(offer(loot) and reappraise(loot), 'other items unaffected')
+check(not C.offer(candle), 'three failures from two requesters: hidden from everyone')
+check(not C.reappraise(candle), 'hidden from reappraisal too')
+check(C.offer(loot) and C.reappraise(loot), 'other items unaffected')
 
--- one requester failing a lot from the same area never hides an item
+-- one requester failing a lot from one area: hidden from it, not from everyone
 for i = 1, 6 do search(anya, P(i % 3, 0, 0), stone, 'exhausted') end
-check(offer(stone), 'one requester in one area: never hidden')
--- but the same requester failing from two areas does (e.g. the restocking golem walking around)
+check(C.offer(stone), 'one requester in one area: not hidden from others')
+check(not A.offer(stone), '... but hidden from that requester')
+-- the same requester failing from a second area hides it from everyone (e.g. the restocking golem walking around)
 search(anya, P(40, 0, 0), stone, 'exhausted')
-check(not offer(stone), 'same requester, two areas: hidden')
+check(not C.offer(stone), 'same requester, two areas: hidden from everyone')
 
--- marking expires after 60 s; new evidence marks it again for twice as long
+-- a requester's own hiding is cleared only by that requester reaching it
+search(anya, P(0, 0, 0), loot, 'exhausted'); search(anya, P(0, 0, 0), loot, 'exhausted')
+check(not A.offer(loot), 'loot hidden from anya')
+search(monty, P(100, 0, 100), loot, 'solved')
+check(not A.offer(loot), "someone else reaching it does not clear anya's hiding")
+search(anya, P(5, 0, 0), loot, 'solved')
+check(A.offer(loot), 'anya reaching it clears it')
+
+-- the shared marking expires after 60 s; new evidence marks it again for twice as long
 clock = clock + 61
-check(offer(candle), 'offered again after 60 s')
+check(C.offer(candle), 'offered again after 60 s')
 search(anya, P(0, 0, 0), candle, 'exhausted'); search(monty, P(100, 0, 100), candle, 'exhausted'); search(monty, P(100, 0, 100), candle, 'exhausted')
 clock = clock + 100
-check(not offer(candle), 'marked again for 120 s: still hidden after 100 s')
+check(not C.offer(candle), 'marked again for 120 s: still hidden after 100 s')
 
--- anybody reaching it clears it at once
+-- anybody reaching it clears the shared marking at once
 search(monty, P(50, 0, 50), candle, 'solved')
-check(offer(candle), 'solved path clears the marking')
+check(C.offer(candle), 'solved path clears the shared marking')
 
 -- the wrapped reappraise callback is removed properly
-search_obj:remove_reappraise_cb(reappraise_cb)
-check(next(search_obj._reappraise_cbs) == nil, 'reappraise callback removed')
+C.obj:remove_reappraise_cb(C.reappraise_cb)
+check(next(C.obj._reappraise_cbs) == nil, 'reappraise callback removed')
 
 intervals[1]()
 for _, l in ipairs(log) do print(l) end
 check(find('marked 2 destinations unreachable (1 again, longer), hid them from item finders 4 times, 1 cleared by a path; hidden now 0 (longest 0 s); marked: bone_candle_holder_iconic 2, hunk_of_stone 1'), 'report')
+check(find('per requester: marked 4 requester/destination pairs, hid 4 times, 1 cleared by that requester reaching it; pairs hidden now 0'), 'per-requester report')
 print(failed == 0 and 'PASS' or ('FAILED ' .. failed))
 return failed
