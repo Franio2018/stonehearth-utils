@@ -964,6 +964,16 @@ static void lw_draw(HDC dc, RECT rc)
     wsprintfA(text, "Stonehearth is %s", lw.seq == SEQ_LOAD ? "loading a save" : "starting");
     TextOutA(mem, 16, 10, text, lstrlenA(text));
 
+    /* a click hides the window until the next load (lw_begin resets hidden_by_user) */
+    SelectObject(mem, small);
+    SetTextColor(mem, RGB(150, 150, 158));
+    {
+        RECT r1;
+        r1.left = 16; r1.top = 15; r1.right = rc.right - 12; r1.bottom = 34;
+        DrawTextA(mem, "click to hide", -1, &r1, DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SetTextColor(mem, RGB(240, 240, 240));
+
     SelectObject(mem, normal);
     if (lw.done) {
         wsprintfA(text, "Done");

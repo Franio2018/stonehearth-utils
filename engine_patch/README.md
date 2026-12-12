@@ -39,7 +39,7 @@ simulation), a progress bar, elapsed time, time left estimated from the
 previous run's phase times (kept in `[loading_times]` in the ini), the game's
 memory and the system's free memory, and the last log line. It only reads
 `stonehearth.log` and memory counters, never takes focus, and a click hides it
-until the next start or load.
+until the next start or load (the window says "click to hide").
 
 `trace_stats` is for diagnostics. Each period it logs the number of
 progress events appended, how many distinct calls sent them, the longest UI
