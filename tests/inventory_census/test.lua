@@ -33,6 +33,10 @@ add(entity(16, 'oak_log', {}, { loc = {} }))                                    
 add(entity(17, 'oak_log', {}, { parent = unit }))                                          -- carried
 add(entity(18, 'sword', { ['stonehearth:equipment_piece'] = { get_owner = function() return unit end } }, { parent = unit }))
 add(entity(19, 'wooden_bed_iconic', { ['stonehearth:iconic_form'] = {} }))                 -- out of world, not stored
+add(entity(20, 'wheat_bale', { ['stonehearth:stacks'] = stacks(3, 10) }, { loc = {} }))     -- partly used, on the ground
+add(entity(21, 'wheat_bale', { ['stonehearth:stacks'] = stacks(4, 10) }, { loc = {} }))
+add(entity(22, 'wheat_bale', { ['stonehearth:stacks'] = stacks(5, 10) }), chest)          -- partly used, in a chest
+add(entity(23, 'wheat_bale', { ['stonehearth:stacks'] = stacks(2, 10) }), backpack)       -- private: not merged
 local wood = { oak_log = true, wooden_door = true, chest = true, workbench = true, wooden_bed_iconic = true }
 local inventory = {
    get_all_items = function() return items end,
@@ -70,11 +74,13 @@ timers[1]()
 for _, l in ipairs(log) do print(l) end
 local all = table.concat(log, '\n')
 local want = {
-   'player_1: 11 items (item_count 11, limit 4500), invalid 0, wood total 8',
+   'player_1: 15 items (item_count 11, limit 4500), invalid 0, wood total 8',
    'placed_other 1 (wood 1) top: wooden_door 1', 'placed_storage 1 (wood 1)', 'placed_workshop 1 (wood 1)',
-   'stored_stockpile 2 (wood 2) top: oak_log 2', 'stored_public 1 (wood 0) top: bread 1', 'stored_private 1 (wood 0)',
-   'ground 1 (wood 1)', 'carried 1 (wood 1)', 'equipped 1 (wood 0) top: sword 1', 'other 1 (wood 1) top: wooden_bed_iconic 1',
-   'partly used stacks 1 top: oak_log 1',
+   'stored_stockpile 2 (wood 2) top: oak_log 2', 'stored_public 2 (wood 0)', 'stored_private 2 (wood 0)',
+   'ground 3 (wood 1)', 'carried 1 (wood 1)', 'equipped 1 (wood 0) top: sword 1', 'other 1 (wood 1) top: wooden_bed_iconic 1',
+   'partly used stacks 5 top: wheat_bale 4, oak_log 1',
+   -- wheat 3+4+5 = 12 of 10 per stack in 3 stacks -> 2 stacks, 1 slot freed; the backpack one is private
+   'merging partly used stacks on the ground and in public storage would free 1 item slots (4 partly used stacks of 2 kinds); most: wheat_bale 1',
    'stockpiles 1 holding 2 items by their own count; ground items inside a stockpile 1',
    'public storage: 2 containers, 1 full, 3 items in 8 slots (+1 unlimited)',
 }

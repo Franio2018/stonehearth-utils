@@ -13,7 +13,10 @@
 --   placed_storage / placed_workshop / placed_other    placed root form of a placeable item, in the world
 --   ground       loose in the world (not placed, not stored)
 --   other        none of the above (out of world, not stored)
--- Also counts partly used stacks (e.g. logs with fewer than max stacks).
+-- Also counts partly used stacks (e.g. logs with fewer than max stacks), and
+-- estimates how many item slots merging the partly used stacks of the same
+-- item and quality would free, for stacks on the ground or in public storage
+-- (each partly used stack counts toward the item limit as a whole item).
 -- Runs 2 minutes after load, then every 15 minutes.
 
 local FIRST_DELAY_MS = 2 * 60 * 1000
@@ -100,6 +103,8 @@ local function census(player_id, inventory)
    local total, invalid = 0, 0
    local count, wood, uris = {}, {}, {}
    local partial, partial_uris = 0, {}
+   local MERGEABLE = { ground = true, stored_public = true, stored_stockpile = true }
+   local merge = {}   -- uri#quality -> { uri, n, sum, max }
    for _, cat in ipairs(ORDER) do
       count[cat], wood[cat], uris[cat] = 0, 0, {}
    end
@@ -149,6 +154,17 @@ local function census(player_id, inventory)
          if stacks and stacks:get_stacks() < stacks:get_max_stacks() then
             partial = partial + 1
             partial_uris[uri] = (partial_uris[uri] or 0) + 1
+            if MERGEABLE[cat] then
+               local okq, q = pcall(function() return item:get_component('stonehearth:item_quality'):get_quality() end)
+               local key = uri .. '#' .. tostring(okq and q or 1)
+               local m = merge[key]
+               if not m then
+                  m = { uri = uri, n = 0, sum = 0, max = stacks:get_max_stacks() }
+                  merge[key] = m
+               end
+               m.n = m.n + 1
+               m.sum = m.sum + stacks:get_stacks()
+            end
          end
       end
    end
@@ -161,6 +177,19 @@ local function census(player_id, inventory)
       end
    end
    write('  partly used stacks %d top: %s', partial, top_of(partial_uris))
+   local freed, mergeable, kinds, freed_uris = 0, 0, 0, {}
+   for _, m in pairs(merge) do
+      local keep = math.ceil(m.sum / math.max(1, m.max))
+      local f = m.n - keep
+      mergeable = mergeable + m.n
+      kinds = kinds + 1
+      if f > 0 then
+         freed = freed + f
+         freed_uris[m.uri] = (freed_uris[m.uri] or 0) + f
+      end
+   end
+   write('  merging partly used stacks on the ground and in public storage would free %d item slots (%d partly used stacks of %d kinds); most: %s',
+         freed, mergeable, kinds, top_of(freed_uris))
 
    -- Public storage space: are items on the ground because there is nowhere to put them?
    local public, full, used, capacity, unlimited = 0, 0, 0, 0, 0
