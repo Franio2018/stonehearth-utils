@@ -1,0 +1,12 @@
+{
+   "info": {
+      "name": "Count Sort",
+      "namespace": "count_sort",
+      "version": 3
+   },
+   "ui": {
+      "js": [
+         "file(ui/count_sort.js)"
+      ]
+   }
+}
