@@ -96,7 +96,7 @@ check(find('astar searches 5: solved 2 (avg 20 ms), exhausted 2 (avg 250 ms), st
 check(find('search start: exhausted 0 at the requester / 2 ahead of it, 0 standable / 2 not / 0 unknown; solved 2 / 0, 2 / 0 / 0'), 'search start stats')
 check(find('solved within 60s after the same requester failed on the same destination: 1 (1 from a start more than 2 blocks away)'), 'recovered after failure')
 check(find('most exhausted: stonehearth_ace:golem 2'), 'exhausted by requester')
-check(find('failing destination #42 stonehearth:resources:wood:oak_log x2: at (20,0,20), on the ground; own spot standable yes, standable neighbours 8/24; last asked by stonehearth_ace:golem from 22 blocks'), 'failing destination described')
+check(find('failing destination #42 stonehearth:resources:wood:oak_log x2: at (20,0,20), on the ground; own spot standable yes, standable neighbours 8/24; last asked by stonehearth_ace:golem from 22 blocks; failed for 1 requesters: stonehearth_ace:golem 2; solved by anyone 2'), 'failing destination described')
 check(find('within 60s of the same requester failing on the same destination: 1 of 2'), 'repeat failures counted')
 check(find('most exhausted destinations: stonehearth:resources:wood:oak_log 2'), 'exhausted by destination')
 check(find('topology at start: exhausted 2 not connected / 0 connected / 0 unknown; solved 1 not connected / 1 connected / 0 unknown'), 'outcome x topology')

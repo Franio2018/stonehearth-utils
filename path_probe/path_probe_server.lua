@@ -103,7 +103,8 @@ local function astar_reset()
              start = { solved = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 },
                        exhausted = { here = 0, ahead = 0, standable = 0, unstandable = 0, err = 0 } },
              recovered = 0, recovered_moved = 0,
-             fail_by_id = {}, last_requester = {} }   -- destination entity id -> count / { who, start }
+             fail_by_id = {}, last_requester = {},   -- destination entity id -> count / { who, start }
+             fail_who = {}, solved_by_id = {} }      -- destination id -> requester -> count / successes by anyone
 end
 astar_reset()
 
@@ -154,7 +155,7 @@ local function count_start(bucket, s)
 end
 
 -- where a destination entity is and whether anyone can stand next to it
-local function describe(id, n, last)
+local function describe(id, n, last, by_who, solved)
    local e = radiant.entities.get_entity(id)
    if not e then
       return string.format('#%d x%d: destroyed', id, n)
@@ -200,9 +201,18 @@ local function describe(id, n, last)
       local s = last.start
       dist = string.format('%.0f', math.sqrt((s.x - loc.x) ^ 2 + (s.y - loc.y) ^ 2 + (s.z - loc.z) ^ 2))
    end
-   return string.format('#%d %s x%d: at %s, %s; own spot standable %s, standable neighbours %d/%d; last asked by %s from %s blocks',
+   local who_list = {}
+   for w, k in pairs(by_who or {}) do
+      who_list[#who_list + 1] = { w = w, k = k }
+   end
+   table.sort(who_list, function(a, b) return a.k > b.k end)
+   local who_parts = {}
+   for i = 1, math.min(3, #who_list) do
+      who_parts[#who_parts + 1] = string.format('%s %d', who_list[i].w, who_list[i].k)
+   end
+   return string.format('#%d %s x%d: at %s, %s; own spot standable %s, standable neighbours %d/%d; last asked by %s from %s blocks; failed for %d requesters: %s; solved by anyone %d',
          id, uri_of(e), n, loc and string.format('(%d,%d,%d)', loc.x, loc.y, loc.z) or '-', place, spot, around, total,
-         last and last.who or '?', dist)
+         last and last.who or '?', dist, #who_list, table.concat(who_parts, ', '), solved or 0)
 end
 
 local function connected(a, b)
@@ -237,6 +247,7 @@ local function patch_astar()
    end
 
    function AStar:_on_solved(...)
+      local solved_path = ...
       if self._pp_t0 and not self._pp_done then
          self._pp_done = true
          astar.solved = astar.solved + 1
@@ -244,6 +255,10 @@ local function patch_astar()
          local c = astar.conn.solved
          c[self._pp_conn or 'err'] = c[self._pp_conn or 'err'] + 1
          count_start(astar.start.solved, { where = self._pp_where, stand = self._pp_stand })
+         local okd, did = pcall(function() return solved_path:get_destination():get_id() end)
+         if okd and did then
+            astar.solved_by_id[did] = (astar.solved_by_id[did] or 0) + 1
+         end
          local f = self._pp_key and last_fail[self._pp_key]
          if f and now_ms() - f.t < REPEAT_MS then
             astar.recovered = astar.recovered + 1
@@ -276,6 +291,13 @@ local function patch_astar()
          astar.exhausted_dest[d] = (astar.exhausted_dest[d] or 0) + 1
          for dest_id in pairs(self._destinations or {}) do
             astar.fail_by_id[dest_id] = (astar.fail_by_id[dest_id] or 0) + 1
+            local fw = astar.fail_who[dest_id]
+            if not fw then
+               fw = {}
+               astar.fail_who[dest_id] = fw
+            end
+            local w = self._pp_uri or '?'
+            fw[w] = (fw[w] or 0) + 1
             astar.last_requester[dest_id] = { who = self._pp_uri, start = self._start_location }
          end
          local uri = self._pp_uri or '?'
@@ -332,7 +354,7 @@ local function astar_report()
    end
    table.sort(ids, function(x, y) return x.n > y.n end)
    for i = 1, math.min(6, #ids) do
-      local ok, line = pcall(describe, ids[i].id, ids[i].n, a.last_requester[ids[i].id])
+      local ok, line = pcall(describe, ids[i].id, ids[i].n, a.last_requester[ids[i].id], a.fail_who[ids[i].id], a.solved_by_id[ids[i].id])
       write('  failing destination %s', ok and line or ('#' .. tostring(ids[i].id) .. ': ' .. tostring(line)))
    end
    local now = now_ms()
